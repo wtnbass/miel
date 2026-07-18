@@ -38,11 +38,11 @@ OK なファイル → stage(= 承認)→ 承認済み表示になる
 - **ラウンド**: submit のたびに 1 ラウンドが確定し、レビューファイルが生成される。
 - ファイルの承認状態は git index が持つ:
 
-| git の状態 | レビュー上の意味 |
-| --- | --- |
-| unstaged / untracked | 未承認 |
-| staged | 承認済み(再編集で自動的に未承認へ戻る) |
-| committed | Approve 済み(セッション完了。表示対象から外れる) |
+| git の状態           | レビュー上の意味                                 |
+| -------------------- | ------------------------------------------------ |
+| unstaged / untracked | 未承認                                           |
+| staged               | 承認済み(再編集で自動的に未承認へ戻る)           |
+| committed            | Approve 済み(セッション完了。表示対象から外れる) |
 
 コメントの状態遷移(コメントだけは git に載らないので mieru が管理する):
 
@@ -55,6 +55,7 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 
 - open / outdated なコメントが次回 submit のレビューファイルに含まれる(resolved は含まれない)。
 - outdated は「対象行が変わった = エージェントが手を入れた可能性が高い」というシグナルであり、修正内容を確認してから人間が resolve する。自動 resolve はしない。
+- resolved は閉じた状態: 編集不可(`x` で reopen してから)、表示はヘッダ 1 行に折りたたみ、**次の submit で state から削除**する。履歴はローテーションされた review.N.md に残るため失われない。ラウンドが進んでも resolved が画面に滞留しない。
 
 ## 決定事項
 
@@ -101,7 +102,7 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 
 ### 5. Approve = commit
 
-- **決定**: レビューの完了はコミットそのもの。mieru 内から staged な変更をコミットできる(メッセージはインライン入力)。open / outdated なコメントが残っていれば確認を挟む。コミットが済むとコメント状態(state.json)をクリアし、次のセッションはまっさらになる。TUI 外で普通に `git commit` しても同じこと(mieru はリロード時に検知してコメントをクリアする)。
+- **決定**: レビューの完了はコミットそのもの。mieru 内から staged な変更をコミットできる(メッセージはインライン入力)。open / outdated なコメントが残っていれば確認を挟む。コミットが済むとコメント状態(state.json)をクリアし、次のセッションはまっさらになる。TUI 外で普通に `git commit` しても同じこと(state.json に HEAD のハッシュを記録しておき、起動時・リロード時に比較して変化を検知する。クリア前に旧コメントを `state.json.prev` へ退避し、通知を出す — 黙って捨てない)。
 - **理由**: セッションの終端が git の自然な区切りと一致し、mieru 独自の「完了処理」概念が要らなくなる。
 - **却下した代替案**: mieru 独自の Approve 処理(当初の決定)— commit と二重の完了概念になる
 
@@ -137,7 +138,7 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 
 ### 10. レビューファイル: 固定パス + ローテーション
 
-- **決定**: 最新のレビューは常に `.mieru/review.md`。再 submit 時、旧版は `.mieru/review.1.md`, `.mieru/review.2.md`, … に退避する(数字が大きいほど古い)。`review.md` の末尾に旧版へのリンク(`@.mieru/review.1.md`)を残し、エージェントが必要に応じて過去ラウンドを参照できるようにする。`.gitignore` への `.mieru/` 追記を初回に提案する。
+- **決定**: 最新のレビューは常に `.mieru/review.md`。再 submit 時、旧版は `.mieru/review.1.md`, `.mieru/review.2.md`, … に退避する(数字が大きいほど古い)。`review.md` の末尾に旧版へのリンク(`@.mieru/review.1.md`)を残し、エージェントが必要に応じて過去ラウンドを参照できるようにする。`.mieru/` は初回利用時に確認なしで `.gitignore` へ追記し、ステータスラインで通知する(mieru 管轄のランタイムディレクトリであり、確認を挟むとコメント初回保存のフローが分断されるため)。
 - **理由**: 固定パスなら「`.mieru/review.md` を読んで」という指示が毎ラウンド同じ文面で通る。エージェントは同じリポジトリで作業しているので相対パスがそのまま使え、sandbox 内のエージェントでも読める。
 - **却下した代替案**: タイムスタンプ付きファイル名のみ — ラウンドごとにパスが変わり、エージェントへの指示を毎回書き換える必要がある
 
@@ -148,8 +149,10 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 
 ### 12. コメント入力 UI: TUI 内インライン入力
 
-- **決定**: 選択行の直下に複数行対応の入力欄をインライン展開する(GitHub のコメント欄のイメージ)。
-- **理由**: コンテキストスイッチなくテンポよく書ける。長文用の $EDITOR エスケープハッチは将来の拡張とする。
+- **決定**: 選択行の直下に複数行対応の入力欄をインライン展開する(GitHub のコメント欄のイメージ)。確定は `Enter`、改行は `Shift+Enter`(レガシー端末用の別名として `Alt+Enter`)、キャンセルは `Esc`。キーヒントは入力欄の直下に表示する。編集中は元のコメント行を隠し、入力欄だけを見せる。
+- **理由**: コンテキストスイッチなくテンポよく書ける。Enter 確定はチャット入力の慣習に合わせる。長文用の $EDITOR エスケープハッチは将来の拡張とする。
+- **許容したトレードオフ**: `Shift+Enter` の区別は kitty keyboard protocol 前提(決定 15 と同じ賭け)。非対応端末では `Alt+Enter` で改行する。
+- **IME**: 入力中は端末の実カーソルを入力位置に置く。ターミナルの IME プリエディットはカーソル位置に描画されるため、これがないと変換中の文字列が画面の隅に表示されてしまう。
 
 ### 13. 技術選定: Rust + ratatui
 
@@ -179,7 +182,8 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 | `Space`             | ページ送り(pager 慣習)                 |
 | `gg` / `G`          | 先頭 / 末尾                            |
 | `v`                 | 範囲選択の開始                         |
-| `c`                 | コメント入力(選択行 or カーソル行)     |
+| `c`                 | コメント入力(コメント行の上では編集)   |
+| `Enter`             | コメント行の上で編集                   |
 | `C`                 | ファイル単位コメント                   |
 | `x`                 | カーソル位置のコメントを resolve       |
 | `d`                 | カーソル位置のコメントを削除           |
@@ -194,7 +198,13 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 - `a`(approve file)と `A`(Approve all = commit)の対称性で覚える。Space は stage トグルではなくページ送りに充てる(lazygit 系の慣習より pager の慣習を優先。mieru は「読む」時間が最も長い)。
 - **端末前提(許容したトレードオフ)**: `Ctrl+j` はレガシー入力では LF と同じバイトになるため、kitty keyboard protocol 対応端末(Ghostty / kitty / WezTerm / foot 等)を前提とし、crossterm の keyboard enhancement flags を有効化して実装する。macOS の `Alt+j/k` は端末側の「Option as Alt」設定(Ghostty なら `macos-option-as-alt`)が必要。非対応環境では該当キーが効かないだけで、他の操作は成立する。
 
-### 16. git 操作: git2 crate (libgit2)
+### 16. UI 文言: 英語
+
+- **決定**: TUI 内の文言(キーヒント、ヘルプ、ステータス表示など)は英語とする。
+- **理由**: OSS として配布する際の既定に合わせる。UI 部品に CJK 文字幅の処理を初期から持ち込まないことで表示まわりを単純に保つ。
+- **補足**: design doc やコミットメッセージなど開発ドキュメントは日本語のまま。
+
+### 17. git 操作: git2 crate (libgit2)
 
 - **決定**: diff の取得・blob の読み出し・index 操作(stage / unstage)・commit は git2 crate を使う。
 - **理由**: diff を型付きで直接取得でき、CLI 出力のパースを自前で持たなくてよい。index 操作も API で完結する。
@@ -207,14 +217,22 @@ draft ──(submit)──> open ──(リロードで対象行が変化)──
 
 ## src/main.rs
 
-### src/main.rs:42-45
+### src/main.rs:42-43
 
-```rust
-fn parse(input: &str) -> Result<Config> {
-    let v = input.split(',');
+```diff
++fn parse(input: &str) -> Result<Config> {
++    let v = input.split(',');
 ```
 
 > ここはエラーを握りつぶしている。エラー型を定義して伝播させて。
+
+### src/main.rs:51 — outdated(対象行が現在の diff に見つからない) — ラウンド 1 からの持ち越し
+
+```diff
+-    let config = parse(input);
+```
+
+> ここを消すな。
 
 ### src/main.rs (ファイル全体) — ラウンド 1 からの持ち越し
 
@@ -238,25 +256,77 @@ fn parse(input: &str) -> Result<Config> {
 
 ## 用語集
 
-| 用語             | 意味                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------- |
-| セッション       | コミットからコミットまでの一連のレビュー。mieru 独自のセッション概念・ID は持たない   |
-| ラウンド         | submit ごとに確定するレビューの 1 巡                                                  |
-| 承認             | ファイルを stage する(`git add`)こと。旧 viewed の accept 側。再編集で自動的に未承認に戻る |
+| 用語             | 意味                                                                                                |
+| ---------------- | --------------------------------------------------------------------------------------------------- |
+| セッション       | コミットからコミットまでの一連のレビュー。mieru 独自のセッション概念・ID は持たない                 |
+| ラウンド         | submit ごとに確定するレビューの 1 巡                                                                |
+| 承認             | ファイルを stage する(`git add`)こと。旧 viewed の accept 側。再編集で自動的に未承認に戻る          |
 | collapse         | ファイルの diff を画面上で畳むこと。旧 viewed の表示制御側。承認とは独立した UI 状態(v1 では未導入) |
-| Approve          | staged な変更をコミットすること。セッションの完了                                     |
-| コメント         | diff 内の行(範囲)またはファイルに紐付くレビュー指摘                                   |
-| draft            | submit 前のコメント。`.mieru/state.json` に即時保存される                             |
-| open             | submit 済みで未解決のコメント。次回 submit にも含まれる                               |
-| outdated         | 対象行が変更・消滅したコメントの状態。引用スニペットとともに残り、人間が resolve する |
-| resolved         | 解決済みコメント。以後のレビューファイルに含まれない                                  |
-| submit           | open/draft のコメントをレビューファイルにレンダリングしてラウンドを確定する操作       |
-| レビューファイル | エージェントに渡す `.mieru/review.md`。ローテーションで履歴が残る                     |
-| hunk             | git diff の変更塊。ナビゲーションの単位                                               |
+| Approve          | staged な変更をコミットすること。セッションの完了                                                   |
+| コメント         | diff 内の行(範囲)またはファイルに紐付くレビュー指摘                                                 |
+| draft            | submit 前のコメント。`.mieru/state.json` に即時保存される                                           |
+| open             | submit 済みで未解決のコメント。次回 submit にも含まれる                                             |
+| outdated         | 対象行が変更・消滅したコメントの状態。引用スニペットとともに残り、人間が resolve する               |
+| resolved         | 解決済みコメント。編集不可・折りたたみ表示で、次の submit 時に state から削除される                 |
+| submit           | open/draft のコメントをレビューファイルにレンダリングしてラウンドを確定する操作                     |
+| レビューファイル | エージェントに渡す `.mieru/review.md`。ローテーションで履歴が残る                                   |
+| hunk             | git diff の変更塊。ナビゲーションの単位                                                             |
+
+## v1 マイルストーン
+
+各マイルストーンは縦切り(終わるたびに動くものが増える)とし、M1 以降は mieru 自身の開発を mieru でレビューする dogfood を進める。並び順は価値が立ち上がる順: ビューア → 承認 → コメント → submit ループ → commit。「美しさ」の磨き込みは最後だが、dogfood で耐えられなくなったら前倒してよい。
+
+### M0: 走る骨組み
+
+- ratatui + crossterm のイベントループ、raw mode、`q` 終了、`?` ヘルプ(キー一覧の常時表示含む)
+- crossterm の keyboard enhancement flags(kitty keyboard protocol)をこの段階で有効化し、`Ctrl+j` / `Alt+j` が取れることを確認する(後回しにするとイベント処理の作り直しになる)
+- **ゴール**: 空の画面が起動し、キー入力が正しく取れて終了できる
+
+### M1: diff ビューア(読むだけ)
+
+- git2 で未コミットの全変更(HEAD vs working tree + untracked)のファイルリストと unified diff を取得・表示(決定 3, 17)
+- ナビゲーション一式: `j/k`, `J/K`, `Ctrl+j/k`, `gg/G`, `Ctrl+d/u`, `Space`(決定 15)
+- `r` 手動リロード
+- **ゴール**: `git diff` + delta の代わりに mieru で自分の変更を読める。dogfood 開始
+
+### M2: 承認 = stage
+
+- `a` で stage / unstage トグル(ファイル単位、untracked は `git add`)(決定 4)
+- ファイルごとの承認状態バッジ(未承認 / staged / 部分 staged / untracked)
+- 部分 stage ファイルの表示を触りながら調整(決定 4 の「触りながら決めること」)
+- **ゴール**: レビューしながらの `git add` を mieru 内で完結できる
+
+### M3: コメント
+
+- `v` 範囲選択、`c` / `C` でインラインコメント入力、`x` resolve、`d` 削除、`Alt+j/k` でコメント間移動(決定 8, 12, 15)
+- `.mieru/state.json` への即時永続化と再起動時の復元(決定 9)
+- 初回起動時の `.gitignore` への `.mieru/` 追記提案(決定 10)
+- **ゴール**: quit しても消えないコメントを diff 上に書ける
+
+### M4: submit とラウンド — ループが回り出す
+
+- submit で `.mieru/review.md` をレンダリング、ローテーション(`review.1.md`, …)と旧版リンク、エージェント向け注意書き(決定 2, 10, 11)
+- リロード時の outdated 検知(引用スニペットとの照合)(決定 8 の状態遷移)
+- **ゴール**: 「コメント → submit → エージェント修正 → リロード → resolve → 再 submit」のコアループが実際のエージェント相手に回る。**v1 の価値はここで立ち上がる**
+
+### M5: Approve = commit
+
+- `A` で staged をコミット(メッセージのインライン入力)、open / outdated コメント残存時の確認(決定 5)
+- TUI 外での commit をリロード時に検知してコメントをクリア(決定 5)
+- open コメントが残るファイルの stage 時確認(決定 4)
+- **ゴール**: レビュー開始からコミットまでが mieru 内で完結する。v1 のフロー全体が閉じる
+
+### M6: 磨き
+
+- syntect による syntax highlight、行内(word-level)diff 強調(決定 14)
+- fs watch による変更検知とステータスライン通知(決定 7)
+- 大きな diff でのパフォーマンス確認(遅延読み込み・部分描画が必要か判断)
+- $EDITOR 連携(`e`)(未決事項の推奨案で実装)
+- **ゴール**: 「美しい diff・動作の軽さ」の水準に到達し、v1 リリース(配布方法をここで決める)
 
 ## 未決事項(推奨付き)
 
-- **$EDITOR 連携の詳細**: `$VISUAL` → `$EDITOR` の順で解決し、`+<line>` 付きで開く(推奨)
+- **$EDITOR 連携の詳細**: `$VISUAL`→`$EDITOR`の順で解決し、`+<line>` 付きで開く(推奨)
 - **配布方法**: cargo install / Homebrew / GitHub Releases のバイナリ。v1 実装後に決める
 
 ## 将来検討(v2 以降)
@@ -270,10 +340,10 @@ fn parse(input: &str) -> Result<Config> {
 
 ## 類似のプロダクト
 
-| | 状態管理 | diff デフォルト | コメント→エージェント | UI |
-| --- | --- | --- | --- | --- |
-| [crit](https://crit.md) | 自前 JSON + round-to-round スナップショット diff | 広い(feature branch では merge-base から、default branch では HEAD から) | あり(コア機能) | ブラウザ (localhost) |
-| [hunk](https://hunk.dev) | git に委譲(承認機能自体を持たない) | 狭い(unstaged + untracked) | なし(agent annotations は逆方向) | TUI |
-| mieru | git に委譲 + コメントのみ自前 | 未コミットの全変更(HEAD vs working tree + untracked) | あり(コア機能) | TUI |
+|                          | 状態管理                                         | diff デフォルト                                                          | コメント→エージェント            | UI                   |
+| ------------------------ | ------------------------------------------------ | ------------------------------------------------------------------------ | -------------------------------- | -------------------- |
+| [crit](https://crit.md)  | 自前 JSON + round-to-round スナップショット diff | 広い(feature branch では merge-base から、default branch では HEAD から) | あり(コア機能)                   | ブラウザ (localhost) |
+| [hunk](https://hunk.dev) | git に委譲(承認機能自体を持たない)               | 狭い(unstaged + untracked)                                               | なし(agent annotations は逆方向) | TUI                  |
+| mieru                    | git に委譲 + コメントのみ自前                    | 未コミットの全変更(HEAD vs working tree + untracked)                     | あり(コア機能)                   | TUI                  |
 
 「git 委譲の承認(stage = accept、commit = Approve)× コメントループ × TUI」の組み合わせが mieru のポジション。crit とはコメントループが重なるが、crit は plan レビューやブラウザ UI へ広がる多機能路線であるのに対し、mieru はコード diff と git ワークフローへの密着に絞る。
