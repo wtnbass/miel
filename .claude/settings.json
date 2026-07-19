@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(miel wait:*)",
+      "Bash(miel done:*)"
+    ]
+  }
+}

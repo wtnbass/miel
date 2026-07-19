@@ -1,0 +1,233 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use git2::Repository;
+use serde_json::{Value, json};
+
+const SKILL: &str = include_str!("../assets/miel-skill.md");
+// miel wait / miel done は skill のループが毎ラウンド実行するため、
+// Claude Code の permission プロンプトを都度出させないよう allow-list へ仕込む。
+const CLAUDE_PERMISSIONS_ALLOW: [&str; 2] = ["Bash(miel wait:*)", "Bash(miel done:*)"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkillTarget {
+    Claude,
+    Codex,
+}
+
+impl SkillTarget {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            _ => bail!("unknown skill target {value:?}; expected claude or codex"),
+        }
+    }
+
+    fn relative_path(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude/skills/miel/SKILL.md",
+            Self::Codex => ".codex/skills/miel/SKILL.md",
+        }
+    }
+}
+
+pub fn install(repo: &Repository, target: SkillTarget, force: bool) -> Result<PathBuf> {
+    let workdir = repo.workdir().context("bare repository")?;
+    install_for_workdir(workdir, target, force)
+}
+
+fn install_for_workdir(workdir: &Path, target: SkillTarget, force: bool) -> Result<PathBuf> {
+    let path = workdir.join(target.relative_path());
+    match fs::read_to_string(&path) {
+        Ok(existing) if existing == SKILL => {
+            if target == SkillTarget::Claude {
+                allow_claude_permissions(workdir)?;
+            }
+            return Ok(path);
+        }
+        Ok(_) if !force => {
+            bail!(
+                "{} already exists with different content; use --force to replace it",
+                path.display()
+            )
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let parent = path.parent().context("skill path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(".SKILL.md.tmp");
+    fs::write(&temporary, SKILL)?;
+    fs::rename(temporary, &path)?;
+
+    if target == SkillTarget::Claude {
+        allow_claude_permissions(workdir)?;
+    }
+    Ok(path)
+}
+
+// `.claude/settings.json` の permissions.allow に miel wait / miel done を追記する。
+// 既存の設定は保持し、force の有無に関わらず常に行う冪等なマージ操作とする。
+fn allow_claude_permissions(workdir: &Path) -> Result<()> {
+    let path = workdir.join(".claude/settings.json");
+    let mut settings: Value = match fs::read_to_string(&path) {
+        Ok(existing) => serde_json::from_str(&existing)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(err) => return Err(err.into()),
+    };
+
+    let object = settings
+        .as_object_mut()
+        .with_context(|| format!("{} is not a JSON object", path.display()))?;
+    let permissions = object
+        .entry("permissions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("{}: .permissions is not a JSON object", path.display()))?;
+    let allow = permissions
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("{}: .permissions.allow is not a JSON array", path.display()))?;
+
+    let mut changed = false;
+    for pattern in CLAUDE_PERMISSIONS_ALLOW {
+        let present = allow.iter().any(|value| value.as_str() == Some(pattern));
+        if !present {
+            allow.push(Value::String(pattern.to_string()));
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+
+    let parent = path.parent().context("settings path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let rendered = serde_json::to_string_pretty(&settings)?;
+    let temporary = parent.join(".settings.json.tmp");
+    fs::write(&temporary, format!("{rendered}\n"))?;
+    fs::rename(temporary, &path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_for_claude_and_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        let codex = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        assert_eq!(claude, dir.path().join(".claude/skills/miel/SKILL.md"));
+        assert_eq!(codex, dir.path().join(".codex/skills/miel/SKILL.md"));
+        assert_eq!(fs::read_to_string(claude).unwrap(), SKILL);
+        assert_eq!(fs::read_to_string(codex).unwrap(), SKILL);
+    }
+
+    #[test]
+    fn identical_content_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        let second = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn protects_changes_unless_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        fs::write(&path, "custom").unwrap();
+        assert!(install_for_workdir(dir.path(), SkillTarget::Claude, false).is_err());
+        install_for_workdir(dir.path(), SkillTarget::Claude, true).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), SKILL);
+    }
+
+    #[test]
+    fn bare_repository_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init_bare(dir.path()).unwrap();
+        assert!(install(&repo, SkillTarget::Claude, false).is_err());
+    }
+
+    fn read_settings(dir: &Path) -> Value {
+        let raw = fs::read_to_string(dir.join(".claude/settings.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn claude_install_allows_wait_and_done() {
+        let dir = tempfile::tempdir().unwrap();
+        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        let settings = read_settings(dir.path());
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        for pattern in CLAUDE_PERMISSIONS_ALLOW {
+            assert!(
+                allow.iter().any(|value| value == pattern),
+                "{pattern} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_install_does_not_touch_claude_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        assert!(!dir.path().join(".claude/settings.json").exists());
+    }
+
+    #[test]
+    fn claude_permissions_merge_preserves_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join(".claude/settings.json");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(
+            &settings_path,
+            r#"{"permissions":{"allow":["Bash(cargo test:*)"]},"otherKey":"value"}"#,
+        )
+        .unwrap();
+
+        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+
+        let settings = read_settings(dir.path());
+        assert_eq!(settings["otherKey"], "value");
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        assert!(allow.iter().any(|value| value == "Bash(cargo test:*)"));
+        for pattern in CLAUDE_PERMISSIONS_ALLOW {
+            assert!(
+                allow.iter().any(|value| value == pattern),
+                "{pattern} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_permissions_merge_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+
+        let settings = read_settings(dir.path());
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        for pattern in CLAUDE_PERMISSIONS_ALLOW {
+            let count = allow.iter().filter(|value| *value == pattern).count();
+            assert_eq!(count, 1, "{pattern} duplicated");
+        }
+    }
+
+    #[test]
+    fn claude_permissions_merge_rejects_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join(".claude/settings.json");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(&settings_path, "not json").unwrap();
+
+        assert!(install_for_workdir(dir.path(), SkillTarget::Claude, false).is_err());
+    }
+}

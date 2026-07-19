@@ -1,12 +1,18 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use git2::Repository;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
-use crate::git::{self, FileDiff, StageState};
+use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
+use crate::git::{self, FileDiff};
+use crate::highlight::{FileHighlight, Highlighter};
 use crate::review::{self, Entry};
-use crate::state::{self, Anchor, Comment, CommentStatus, Store};
+use crate::runtime::Runtime;
+use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
 
 #[derive(Clone, Copy)]
 pub enum Row {
@@ -62,15 +68,15 @@ pub struct InputState {
     pub editing: Option<u64>,
 }
 
-// y/n を待つ確認。未解決コメントを残したままの stage / commit はミスの可能性が高い
+// y/n を待つ確認。未解決コメントを残したままの Approve は確認する。
 pub enum Confirm {
-    StageWithComments { file: usize },
-    CommitWithComments,
+    ApproveWithComments,
 }
 
 pub struct App {
     repo: Repository,
     workdir: PathBuf,
+    runtime: Runtime,
     pub store: Store,
     pub should_quit: bool,
     pub show_help: bool,
@@ -85,16 +91,30 @@ pub struct App {
     pub select_anchor: Option<usize>,
     pub input: Option<InputState>,
     pub confirm: Option<Confirm>,
-    pub commit_input: Option<String>,
+    pub fs_changed: bool,
+    pub pending_editor: Option<(String, PathBuf, u32)>,
+    // 直近の描画で sticky ヘッダが出ていたか (クリック位置 → 行の変換に必要)
+    pub last_sticky: bool,
+    last_click: Option<(Instant, usize)>,
+    drag_origin: Option<usize>,
+    pub highlights: HashMap<usize, FileHighlight>,
+    highlighter: Highlighter,
     pending_g: bool,
 }
 
 impl App {
-    pub fn new(kitty_protocol: bool, repo: Repository, files: Vec<FileDiff>, store: Store) -> Self {
+    pub fn new(
+        kitty_protocol: bool,
+        repo: Repository,
+        runtime: Runtime,
+        files: Vec<FileDiff>,
+        store: Store,
+    ) -> Self {
         let workdir = repo.workdir().map(PathBuf::from).unwrap_or_default();
         let mut app = Self {
             repo,
             workdir,
+            runtime,
             store,
             should_quit: false,
             show_help: false,
@@ -109,7 +129,13 @@ impl App {
             select_anchor: None,
             input: None,
             confirm: None,
-            commit_input: None,
+            fs_changed: false,
+            pending_editor: None,
+            last_sticky: false,
+            last_click: None,
+            drag_origin: None,
+            highlights: HashMap::new(),
+            highlighter: Highlighter::new(),
             pending_g: false,
         };
         app.sync_session();
@@ -117,16 +143,47 @@ impl App {
         app
     }
 
-    // HEAD が変わっていたら前セッションのコメントをクリアする
+    // HEAD が変わっていたら前セッションを backup / terminal event の規則で閉じる。
     fn sync_session(&mut self) {
         let head = git::head_id(&self.repo);
-        match self.store.sync_head(head) {
-            Ok(true) => {
-                self.status_message =
-                    Some("HEAD changed — previous comments moved to state.json.prev".into());
-            }
-            Ok(false) => {}
-            Err(err) => self.status_message = Some(format!("state save failed: {err}")),
+        let result = match self.store.head_status(&head) {
+            HeadStatus::Unchanged => Ok(None),
+            HeadStatus::Uninitialized => self.store.adopt_head(head).map(|()| None),
+            HeadStatus::Changed {
+                approved,
+                has_active_data,
+                session_id,
+            } => (|| {
+                if has_active_data && !approved {
+                    let generation = self.store.next_generation()?;
+                    self.runtime.backup_active(generation)?;
+                    if let Some(session_id) = session_id {
+                        let body = render_cancelled(generation, &session_id, head.as_deref());
+                        let metadata = EventMetadata::new(
+                            generation,
+                            EventKind::Cancelled,
+                            &body,
+                            Some(session_id),
+                            None,
+                        );
+                        self.runtime.publish_event(&metadata, &body)?;
+                    }
+                }
+                self.runtime.clear_reviews()?;
+                self.store.clear_for_head(head)?;
+                Ok(Some(if approved {
+                    "HEAD changed — approved review state cleared"
+                } else if has_active_data {
+                    "HEAD changed — review state backed up and cancelled"
+                } else {
+                    "HEAD changed — review state cleared"
+                }))
+            })(),
+        };
+        match result {
+            Ok(Some(message)) => self.status_message = Some(message.into()),
+            Ok(None) => {}
+            Err(err) => self.status_message = Some(format!("HEAD cleanup failed: {err}")),
         }
     }
 
@@ -138,10 +195,6 @@ impl App {
 
         if self.input.is_some() {
             self.handle_input_key(key);
-            return;
-        }
-        if self.commit_input.is_some() {
-            self.handle_commit_input_key(key);
             return;
         }
         if self.confirm.is_some() {
@@ -158,6 +211,7 @@ impl App {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('q') if key.modifiers.is_empty() => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = !self.show_help,
@@ -168,17 +222,20 @@ impl App {
                     self.select_anchor = None;
                 }
             }
-            KeyCode::Char('j') if alt => self.jump(1, Row::is_comment_header),
-            KeyCode::Char('k') if alt => self.jump(-1, Row::is_comment_header),
-            KeyCode::Char('j') if ctrl => self.jump(1, Row::is_file),
-            KeyCode::Char('k') if ctrl => self.jump(-1, Row::is_file),
-            KeyCode::Char('d') if ctrl => self.move_cursor(self.half_page()),
-            KeyCode::Char('u') if ctrl => self.move_cursor(-self.half_page()),
-            KeyCode::Char('j') => self.move_cursor(1),
-            KeyCode::Char('k') => self.move_cursor(-1),
+            // 上下矢印は j/k の完全なエイリアス (modifier も同じ対応、Shift+矢印 = J/K)
+            KeyCode::Char('j') | KeyCode::Down if alt => self.jump(1, Row::is_comment_header),
+            KeyCode::Char('k') | KeyCode::Up if alt => self.jump(-1, Row::is_comment_header),
+            KeyCode::Char('j') | KeyCode::Down if ctrl => self.jump(1, Row::is_file),
+            KeyCode::Char('k') | KeyCode::Up if ctrl => self.jump(-1, Row::is_file),
+            KeyCode::Down if shift => self.jump(1, Row::is_hunk_start),
+            KeyCode::Up if shift => self.jump(-1, Row::is_hunk_start),
+            KeyCode::Char('d') if ctrl => self.page_move(self.half_page()),
+            KeyCode::Char('u') if ctrl => self.page_move(-self.half_page()),
+            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Char('J') => self.jump(1, Row::is_hunk_start),
             KeyCode::Char('K') => self.jump(-1, Row::is_hunk_start),
-            KeyCode::Char(' ') => self.move_cursor(self.half_page() * 2),
+            KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
             KeyCode::Char('a') => self.toggle_stage(),
             KeyCode::Char('v') => self.toggle_select(),
             KeyCode::Char('c') => self.open_comment_input(),
@@ -189,6 +246,7 @@ impl App {
             KeyCode::Char('d') => self.delete_at_cursor(),
             KeyCode::Char('S') => self.submit(),
             KeyCode::Char('A') => self.approve(),
+            KeyCode::Char('e') => self.open_in_editor(),
             KeyCode::Char('g') => self.pending_g = true,
             KeyCode::Char('G') => {
                 self.cursor = self.rows.len().saturating_sub(1);
@@ -227,6 +285,149 @@ impl App {
             KeyCode::Tab => input.buffer.push_str("    "),
             KeyCode::Char(c) if !ctrl && !alt => input.buffer.push(c),
             _ => {}
+        }
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    // ホイール = カーソル移動 (スクロールはカーソル追従で追いつく)、左クリック = 行選択。
+    // 入力・確認中は入力欄の位置がカーソル行に紐付いているため無視する
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.input.is_some() || self.confirm.is_some() {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.page_move(3),
+            MouseEventKind::ScrollUp => self.page_move(-3),
+            MouseEventKind::Down(MouseButton::Left) => self.mouse_down(mouse.row),
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(mouse.row),
+            _ => {}
+        }
+    }
+
+    fn mouse_down(&mut self, screen_row: u16) {
+        let Some(target) = self.screen_to_row(screen_row) else {
+            return;
+        };
+        // 選択範囲の内側へのクリックは選択を保持する。これがないと
+        // ドラッグ選択 → ダブルクリックの 1 打目で選択が消えてしまう
+        let inside_selection = self
+            .selection_range()
+            .is_some_and(|(start, end)| target >= start && target <= end);
+        if !inside_selection {
+            self.select_anchor = None;
+            self.cursor = target;
+            self.snap_to_selectable();
+        }
+        self.drag_origin = Some(self.cursor);
+
+        // ダブルクリック (同一行を 400ms 以内) でコメント開始
+        let now = Instant::now();
+        let double = self.last_click.take().is_some_and(|(at, row)| {
+            row == target && now.duration_since(at) < Duration::from_millis(400)
+        });
+        if double {
+            self.open_comment_input();
+        } else {
+            self.last_click = Some((now, target));
+        }
+    }
+
+    // ドラッグで範囲選択。押下位置が diff 行のときだけ選択になり、
+    // それ以外はカーソル移動として振る舞う
+    fn mouse_drag(&mut self, screen_row: u16) {
+        let Some(target) = self.screen_to_row(screen_row) else {
+            return;
+        };
+        if self.select_anchor.is_none()
+            && let Some(origin) = self.drag_origin
+            && matches!(self.rows.get(origin), Some(Row::Line(..)))
+        {
+            self.select_anchor = Some(origin);
+        }
+        self.cursor = target;
+        self.snap_to_selectable();
+    }
+
+    // ビューとカーソルを同量動かし、カーソルの画面内相対位置を保つ
+    // (vim / helix の Ctrl+d/u やホイールスクロールと同じ挙動)
+    fn page_move(&mut self, delta: isize) {
+        let max_scroll = self.rows.len().saturating_sub(self.viewport_height.max(1)) as isize;
+        self.scroll = (self.scroll as isize + delta).clamp(0, max_scroll.max(0)) as usize;
+        self.move_cursor(delta);
+    }
+
+    // 画面上の行位置をバッファ上の行 index に変換する
+    fn screen_to_row(&self, screen_row: u16) -> Option<usize> {
+        let screen_row = screen_row as usize;
+        // 最下行はステータスライン
+        if screen_row >= self.viewport_height {
+            return None;
+        }
+        let target = if self.last_sticky {
+            if screen_row == 0 {
+                // sticky ヘッダのクリックは実体のファイルヘッダ行へ
+                let file = self.rows.get(self.scroll)?.file_index();
+                return self
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, Row::File(f) if *f == file));
+            }
+            self.scroll + screen_row - 1
+        } else {
+            self.scroll + screen_row
+        };
+        (target < self.rows.len()).then_some(target)
+    }
+
+    // fs watch の通知。.git / .miel / gitignore 対象は無関係な変更として無視する
+    pub fn handle_fs_change(&mut self, paths: &[PathBuf]) {
+        if self.fs_changed {
+            return;
+        }
+        let relevant = paths.iter().any(|path| {
+            let Ok(rel) = path.strip_prefix(&self.workdir) else {
+                return false;
+            };
+            let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
+            if matches!(first, Some(".git") | Some(".miel")) {
+                return false;
+            }
+            !self.repo.is_path_ignored(rel).unwrap_or(false)
+        });
+        if relevant {
+            self.fs_changed = true;
+        }
+    }
+
+    // e: カーソル位置を $VISUAL / $EDITOR で開く (実行は main のイベントループ側)
+    fn open_in_editor(&mut self) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let Ok(editor) = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")) else {
+            self.status_message = Some("$VISUAL / $EDITOR is not set".into());
+            return;
+        };
+        let file = &self.files[row.file_index()];
+        let line = match *row {
+            Row::Line(f, h, l) => {
+                let line = &self.files[f].hunks[h].lines[l];
+                line.new_lineno.or(line.old_lineno).unwrap_or(1)
+            }
+            _ => 1,
+        };
+        self.pending_editor = Some((editor, self.workdir.join(&file.path), line));
+    }
+
+    pub fn ensure_highlight(&mut self, file: usize) {
+        if !self.highlights.contains_key(&file)
+            && let Some(diff) = self.files.get(file)
+        {
+            self.highlights
+                .insert(file, self.highlighter.highlight_file(diff));
         }
     }
 
@@ -290,6 +491,14 @@ impl App {
     }
 
     fn open_input_for_file(&mut self, file: usize) {
+        // 入力欄はカーソル直下に出るので、アンカーであるファイルヘッダへ移動する
+        if let Some(pos) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::File(f) if *f == file))
+        {
+            self.cursor = pos;
+        }
         self.input = Some(InputState {
             target_path: self.files[file].path.clone(),
             target_anchor: Anchor::File,
@@ -336,28 +545,9 @@ impl App {
                 self.select_anchor = None;
                 self.status_message = None;
                 self.refresh_rows();
-                self.ensure_gitignore();
             }
             Err(err) => self.status_message = Some(format!("comment save failed: {err}")),
         }
-    }
-
-    // .mieru/ は mieru 管轄のランタイムディレクトリなので、確認なしで
-    // .gitignore に追記し、通知だけ出す
-    fn ensure_gitignore(&mut self) {
-        if self.store.gitignore_prompted {
-            return;
-        }
-        if !state::gitignore_has_mieru(&self.workdir) {
-            match state::append_mieru_to_gitignore(&self.workdir) {
-                Ok(()) => self.status_message = Some("added .mieru/ to .gitignore".into()),
-                Err(err) => {
-                    self.status_message = Some(format!("gitignore update failed: {err}"));
-                    return;
-                }
-            }
-        }
-        let _ = self.store.mark_gitignore_prompted();
     }
 
     fn toggle_resolved_at_cursor(&mut self) {
@@ -385,13 +575,6 @@ impl App {
             return;
         };
         let file = row.file_index();
-        // 指摘を残したまま承認するのは大抵ミスなので確認を挟む。unstage 方向は確認なし
-        if self.files[file].stage != StageState::Staged
-            && self.file_has_unresolved_comments(&self.files[file].path)
-        {
-            self.confirm = Some(Confirm::StageWithComments { file });
-            return;
-        }
         self.do_toggle_stage(file);
     }
 
@@ -402,13 +585,6 @@ impl App {
         }
     }
 
-    fn file_has_unresolved_comments(&self, path: &str) -> bool {
-        self.store
-            .comments
-            .iter()
-            .any(|c| c.path == path && c.status != CommentStatus::Resolved)
-    }
-
     fn any_unresolved_comments(&self) -> bool {
         self.store
             .comments
@@ -416,26 +592,21 @@ impl App {
             .any(|c| c.status != CommentStatus::Resolved)
     }
 
-    // A: staged な変更をコミットしてセッションを完了する (Approve = commit)
+    // A: 現在の未コミット差分を Approve し、レビューループを完了する。
     fn approve(&mut self) {
-        match git::has_staged_changes(&self.repo) {
-            Ok(false) => self.status_message = Some("nothing staged to commit".into()),
-            Ok(true) => {
-                if self.any_unresolved_comments() {
-                    self.confirm = Some(Confirm::CommitWithComments);
-                } else {
-                    self.commit_input = Some(String::new());
-                }
-            }
-            Err(err) => self.status_message = Some(format!("commit check failed: {err}")),
+        if self.files.is_empty() {
+            self.status_message = Some("no uncommitted changes to approve".into());
+        } else if self.any_unresolved_comments() {
+            self.confirm = Some(Confirm::ApproveWithComments);
+        } else {
+            self.do_approve();
         }
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') => match self.confirm.take() {
-                Some(Confirm::StageWithComments { file }) => self.do_toggle_stage(file),
-                Some(Confirm::CommitWithComments) => self.commit_input = Some(String::new()),
+                Some(Confirm::ApproveWithComments) => self.do_approve(),
                 None => {}
             },
             KeyCode::Char('n') | KeyCode::Esc => self.confirm = None,
@@ -443,52 +614,19 @@ impl App {
         }
     }
 
-    fn handle_commit_input_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Esc => {
-                self.commit_input = None;
-                return;
-            }
-            KeyCode::Enter if !shift && !alt => {
-                self.do_commit();
-                return;
-            }
-            _ => {}
-        }
-        let Some(buffer) = self.commit_input.as_mut() else {
-            return;
-        };
-        match key.code {
-            KeyCode::Enter => buffer.push('\n'),
-            KeyCode::Backspace => {
-                buffer.pop();
-            }
-            KeyCode::Tab => buffer.push_str("    "),
-            KeyCode::Char(c) if !ctrl && !alt => buffer.push(c),
-            _ => {}
-        }
-    }
-
-    fn do_commit(&mut self) {
-        let Some(message) = self.commit_input.clone() else {
-            return;
-        };
-        if message.trim().is_empty() {
-            self.status_message = Some("empty commit message".into());
-            return;
-        }
-        match git::commit(&self.repo, message.trim_end()) {
-            Ok(short) => {
-                self.commit_input = None;
-                // reload 内の sync_session が HEAD 変化を検知してコメントをクリアする
-                self.reload();
-                self.status_message = Some(format!("committed {short} — session complete"));
-            }
-            // 失敗時は入力を保持し、メッセージを書き直せるようにする
-            Err(err) => self.status_message = Some(format!("commit failed: {err}")),
+    fn do_approve(&mut self) {
+        let result = (|| {
+            let diff_hash = git::diff_hash(&self.repo, &self.files)?;
+            let session_id = self.store.approve(diff_hash)?;
+            let generation = self.store.next_generation()?;
+            let body = render_approved(generation, session_id.as_deref());
+            let metadata =
+                EventMetadata::new(generation, EventKind::Approved, &body, session_id, None);
+            self.runtime.publish_event(&metadata, &body)
+        })();
+        match result {
+            Ok(()) => self.status_message = Some("approved current changes".into()),
+            Err(err) => self.status_message = Some(format!("approve failed: {err}")),
         }
     }
 
@@ -496,8 +634,10 @@ impl App {
         match git::collect_diff(&self.repo) {
             Ok(files) => {
                 self.status_message = None;
+                self.fs_changed = false;
                 self.sync_session();
                 self.set_files(files);
+                let _ = self.runtime.clear_done();
             }
             Err(err) => self.status_message = Some(format!("reload failed: {err}")),
         }
@@ -517,13 +657,19 @@ impl App {
     }
 
     fn set_files(&mut self, files: Vec<FileDiff>) {
+        match git::diff_hash(&self.repo, &files).and_then(|hash| self.store.sync_approval(&hash)) {
+            Ok(true) => self.status_message = Some("changes since approval".into()),
+            Ok(false) => {}
+            Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
+        }
         self.files = files;
+        self.highlights.clear();
         self.mark_outdated_comments();
         self.refresh_rows();
     }
 
     // open コメントのうち、対象行 (またはファイル) が diff から消えたものを outdated にする。
-    // 一方通行: スニペットが再び現れても自動では open に戻さない (design doc 決定 8)
+    // 一方通行とし、スニペットが再び現れても自動では open に戻さない。
     fn mark_outdated_comments(&mut self) {
         let ids: Vec<u64> = self
             .store
@@ -568,16 +714,47 @@ impl App {
             }
         };
         let entries = self.build_review_entries(round);
-        match review::write_review(&self.workdir.join(".mieru"), round, &entries) {
+        let generation = match self.store.next_generation() {
+            Ok(generation) => generation,
+            Err(err) => {
+                self.status_message = Some(format!("state save failed: {err}"));
+                return;
+            }
+        };
+        let session_id = self
+            .store
+            .session_id()
+            .expect("begin_round starts a session")
+            .to_string();
+        match review::write_review(self.runtime.dir(), generation, &session_id, round, &entries)
+            .and_then(|path| {
+                let body = std::fs::read_to_string(&path)?;
+                let metadata = EventMetadata::new(
+                    generation,
+                    EventKind::Review,
+                    &body,
+                    Some(session_id),
+                    Some(round),
+                );
+                self.runtime.publish_event(&metadata, &body)?;
+                Ok(path)
+            }) {
             Ok(_) => {
                 self.status_message = Some(format!(
-                    "wrote .mieru/review.md (round {round}, {} comments)",
+                    "submitted review (round {round}, {} comments)",
                     entries.len()
                 ));
             }
             Err(err) => self.status_message = Some(format!("submit failed: {err}")),
         }
         self.refresh_rows();
+    }
+
+    pub fn poll_agent_done(&mut self) {
+        if self.runtime.is_done() {
+            self.fs_changed = true;
+            self.status_message = Some("agent done — press r to reload".into());
+        }
     }
 
     // レビューファイルの並び: diff のファイル順 → ファイル内はファイル単位・
@@ -815,6 +992,7 @@ fn format_key(key: KeyEvent) -> String {
 mod tests {
     use super::*;
     use crate::git::{DiffLine, FileStatus, Hunk, StageState};
+    use git2::Signature;
 
     fn line(origin: char, content: &str) -> DiffLine {
         DiffLine {
@@ -846,9 +1024,43 @@ mod tests {
     fn app_with(files: Vec<FileDiff>) -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
-        let store = Store::load(&repo).unwrap();
-        let app = App::new(false, repo, files, store);
+        let runtime = Runtime::for_workdir(dir.path(), &dir.path().join("state-home")).unwrap();
+        let store = Store::load(&runtime).unwrap();
+        let app = App::new(false, repo, runtime, files, store);
         (dir, app)
+    }
+
+    fn commit_file(repo: &Repository, path: &str, message: &str) {
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(path)).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = Signature::now("test", "test@example.com").unwrap();
+        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let parents: Vec<_> = parent.iter().collect();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parents,
+        )
+        .unwrap();
+    }
+
+    fn committed_app() -> (tempfile::TempDir, tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "one\n").unwrap();
+        commit_file(&repo, "a", "initial");
+        std::fs::write(dir.path().join("a"), "two\n").unwrap();
+        let files = git::collect_diff(&repo).unwrap();
+        let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
+        let store = Store::load(&runtime).unwrap();
+        let app = App::new(false, repo, runtime, files, store);
+        (dir, state, app)
     }
 
     // rows: [File, Hunk, L0, L1, Hunk, L0, File(binary)]
@@ -973,8 +1185,7 @@ mod tests {
 
         assert!(app.input.is_none());
         assert_eq!(app.store.comments[0].body, "h\ni");
-        // .gitignore は確認なしで追記される
-        assert!(state::gitignore_has_mieru(&app.workdir));
+        assert!(app.runtime.state_path().exists());
     }
 
     #[test]
@@ -1038,7 +1249,7 @@ mod tests {
 
         assert_eq!(app.store.comments[0].status, CommentStatus::Open);
         assert_eq!(app.store.comments[0].round, Some(1));
-        let text = std::fs::read_to_string(app.workdir.join(".mieru").join("review.md")).unwrap();
+        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
         assert!(text.contains("# Review (round 1)"));
         assert!(text.contains("## a"));
         assert!(text.contains("```diff\n+x1\n```"));
@@ -1049,11 +1260,11 @@ mod tests {
             .add("a".into(), Anchor::File, "second".into())
             .unwrap();
         app.submit();
-        let text = std::fs::read_to_string(app.workdir.join(".mieru").join("review.md")).unwrap();
+        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
         assert!(text.contains("# Review (round 2)"));
         assert!(text.contains("ラウンド 1 からの持ち越し"));
         assert!(text.contains("> second"));
-        assert!(app.workdir.join(".mieru").join("review.1.md").exists());
+        assert!(app.runtime.dir().join("review.1.md").exists());
     }
 
     #[test]
@@ -1065,7 +1276,7 @@ mod tests {
         app.store.toggle_resolved(1).unwrap();
         app.submit();
         assert!(app.status_message.as_deref() == Some("no comments to submit"));
-        assert!(!app.workdir.join(".mieru").join("review.md").exists());
+        assert!(!app.runtime.review_path().exists());
     }
 
     #[test]
@@ -1089,7 +1300,7 @@ mod tests {
 
         // outdated も次の submit に含まれる
         app.submit();
-        let text = std::fs::read_to_string(app.workdir.join(".mieru").join("review.md")).unwrap();
+        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
         assert!(text.contains("outdated(対象行が現在の diff に見つからない)"));
     }
 
@@ -1134,13 +1345,29 @@ mod tests {
 
         assert_eq!(app.store.comments.len(), 1);
         assert_eq!(app.store.comments[0].body, "keep");
-        let text = std::fs::read_to_string(app.workdir.join(".mieru").join("review.md")).unwrap();
+        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
         assert!(text.contains("> keep"));
         assert!(!text.contains("> done"));
     }
 
     #[test]
-    fn stage_with_unresolved_comments_requires_confirmation() {
+    fn done_marker_notifies_until_reload_then_is_cleared() {
+        let (_dir, mut app) = app();
+        std::fs::create_dir_all(app.runtime.done_path().parent().unwrap()).unwrap();
+        std::fs::write(app.runtime.done_path(), "1").unwrap();
+        app.poll_agent_done();
+        assert!(app.fs_changed);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("agent done — press r to reload")
+        );
+
+        app.reload();
+        assert!(!app.runtime.is_done());
+    }
+
+    #[test]
+    fn stage_with_unresolved_comments_needs_no_confirmation() {
         let (dir, mut app) = app();
         std::fs::write(dir.path().join("a"), "content\n").unwrap();
         app.store
@@ -1150,83 +1377,242 @@ mod tests {
 
         app.cursor = 0; // File(0) = "a"
         app.toggle_stage();
-        assert!(matches!(
-            app.confirm,
-            Some(Confirm::StageWithComments { file: 0 })
-        ));
-
-        // n でキャンセル → stage されない
-        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(app.confirm.is_none());
-
-        // y で実行 → index に入る
-        app.toggle_stage();
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(app.confirm.is_none());
-        assert!(git::has_staged_changes(&app.repo).unwrap());
+        assert!(
+            app.repo
+                .index()
+                .unwrap()
+                .get_path(std::path::Path::new("a"), 0)
+                .is_some()
+        );
     }
 
     #[test]
-    fn approve_commits_and_ends_session() {
+    fn approve_does_not_change_head_or_index() {
         let (dir, mut app) = app();
-        app.repo
-            .config()
-            .unwrap()
-            .set_str("user.name", "t")
-            .unwrap();
-        app.repo
-            .config()
-            .unwrap()
-            .set_str("user.email", "t@example.com")
-            .unwrap();
         std::fs::write(dir.path().join("a"), "content\n").unwrap();
         app.cursor = 0;
         app.toggle_stage();
+        let head = git::head_id(&app.repo);
+        let index_len = app.repo.index().unwrap().len();
 
-        // コメントなし → 確認なしでメッセージ入力へ
         app.approve();
-        assert!(app.commit_input.is_some());
-        for c in "add a".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-        }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
-        assert!(app.commit_input.is_none());
-        assert!(git::head_id(&app.repo).is_some());
-        assert!(!git::has_staged_changes(&app.repo).unwrap());
-        assert!(
-            app.status_message
-                .as_deref()
-                .unwrap()
-                .contains("session complete")
+        assert_eq!(git::head_id(&app.repo), head);
+        assert_eq!(app.repo.index().unwrap().len(), index_len);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("approved current changes")
         );
+        assert!(app.store.approved_diff_hash().is_some());
+        let (event, body) = app.runtime.read_event().unwrap();
+        assert_eq!(event.kind, EventKind::Approved);
+        assert!(body.contains("miel-event: approved"));
     }
 
     #[test]
     fn approve_with_unresolved_comments_asks_first() {
         let (dir, mut app) = app();
         std::fs::write(dir.path().join("a"), "content\n").unwrap();
-        app.cursor = 0;
-        app.toggle_stage();
         app.store
             .add("a".into(), Anchor::File, "note".into())
             .unwrap();
 
         app.approve();
-        assert!(matches!(app.confirm, Some(Confirm::CommitWithComments)));
+        assert!(matches!(app.confirm, Some(Confirm::ApproveWithComments)));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(app.commit_input.is_some());
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("approved current changes")
+        );
     }
 
     #[test]
-    fn approve_without_staged_changes_is_rejected() {
-        let (_dir, mut app) = app();
+    fn approve_without_uncommitted_changes_is_rejected() {
+        let (_dir, mut app) = app_with(Vec::new());
         app.approve();
-        assert!(app.commit_input.is_none());
         assert_eq!(
             app.status_message.as_deref(),
-            Some("nothing staged to commit")
+            Some("no uncommitted changes to approve")
         );
+    }
+
+    #[test]
+    fn head_change_before_approve_backs_up_and_cancels_session() {
+        let (_dir, _state, mut app) = committed_app();
+        app.store
+            .add("a".into(), Anchor::File, "review this".into())
+            .unwrap();
+        app.submit();
+        commit_file(&app.repo, "a", "external commit");
+
+        app.reload();
+
+        assert!(app.store.comments.is_empty());
+        assert!(!app.runtime.review_path().exists());
+        let backups = app.runtime.dir().join("backups");
+        let backup = std::fs::read_dir(backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(backup.join("state.json").exists());
+        assert!(backup.join("review.md").exists());
+        let (event, body) = app.runtime.read_event().unwrap();
+        assert_eq!(event.kind, EventKind::Cancelled);
+        assert!(body.contains("これは Approve ではない"));
+    }
+
+    #[test]
+    fn head_change_after_approve_clears_without_backup() {
+        let (_dir, _state, mut app) = committed_app();
+        app.store
+            .add("a".into(), Anchor::File, "review this".into())
+            .unwrap();
+        app.submit();
+        app.approve();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.store.comments.is_empty());
+        assert!(app.runtime.review_path().exists());
+        commit_file(&app.repo, "a", "approved commit");
+
+        app.reload();
+
+        assert!(app.store.comments.is_empty());
+        assert!(!app.runtime.review_path().exists());
+        assert!(!app.runtime.dir().join("backups").exists());
+    }
+
+    #[test]
+    fn file_comment_moves_cursor_to_file_header() {
+        let (_dir, mut app) = app();
+        // ファイル 0 の diff 行にカーソルを置いてから C 相当を実行
+        app.move_cursor(2);
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, ..)));
+
+        app.open_file_comment_input();
+        assert!(matches!(app.rows[app.cursor], Row::File(0)));
+        let input = app.input.as_ref().unwrap();
+        assert_eq!(input.target_anchor, Anchor::File);
+        assert_eq!(input.target_path, "a");
+    }
+
+    #[test]
+    fn mouse_scroll_and_click_move_cursor() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown));
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp));
+        assert!(matches!(app.rows[app.cursor], Row::File(0)));
+
+        // 画面 2 行目 (@@ 行) のクリックは近くの selectable 行へスナップ
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)));
+        assert!(app.rows[app.cursor].is_selectable());
+
+        // 入力中は無視される
+        app.open_file_comment_input();
+        let before = app.cursor;
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown));
+        assert_eq!(app.cursor, before);
+    }
+
+    #[test]
+    fn arrow_keys_alias_jk() {
+        let (_dir, mut app) = app();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 0, 0)));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert!(matches!(app.rows[app.cursor], Row::File(1)));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+    }
+
+    #[test]
+    fn double_click_opens_comment_input() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        let click = |app: &mut App| {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        click(&mut app);
+        assert!(app.input.is_none());
+        click(&mut app);
+        let input = app.input.as_ref().unwrap();
+        assert!(matches!(input.target_anchor, Anchor::Lines { .. }));
+    }
+
+    #[test]
+    fn drag_selects_line_range() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.select_anchor.is_none());
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 0,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        let (start, end) = app.selection_range().unwrap();
+        assert!(matches!(app.rows[start], Row::Line(0, 0, 0)));
+        assert!(matches!(app.rows[end], Row::Line(0, 0, 1)));
+
+        // 選択範囲内をダブルクリック → 選択を保持したまま範囲コメントが開く
+        let click = |app: &mut App, row: u16| {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        click(&mut app, 2);
+        assert!(app.selection_range().is_some(), "1 打目で選択が消えない");
+        click(&mut app, 2);
+        let input = app.input.as_ref().unwrap();
+        match &input.target_anchor {
+            Anchor::Lines { snippet } => assert_eq!(snippet.len(), 2),
+            other => panic!("unexpected anchor: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn page_move_keeps_relative_cursor_position() {
+        let lines = (0..100).map(|i| line(' ', &format!("l{i}"))).collect();
+        let (_dir, mut app) = app_with(vec![file("a", vec![hunk(lines)])]);
+        app.viewport_height = 20;
+        app.move_cursor(10);
+        let rel = app.cursor - app.scroll;
+
+        app.page_move(10);
+        assert_eq!(app.scroll, 10);
+        assert_eq!(app.cursor - app.scroll, rel);
+
+        // 先頭側はクランプされ、カーソルは動ける分だけ動く
+        app.page_move(-100);
+        assert_eq!(app.scroll, 0);
+        assert!(matches!(app.rows[app.cursor], Row::File(0)));
     }
 
     #[test]

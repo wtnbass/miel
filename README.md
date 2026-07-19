@@ -1,0 +1,140 @@
+# miel
+
+**Keep a human eye on agent-written code.**
+
+A diff review TUI for working with coding agents.
+
+Review uncommitted changes, leave GitHub-style comments, and hand them back to your agent as Markdown events. Finish the review with an explicit Approve that does not stage or commit anything.
+
+The name *miel* comes from the Japanese word *mieru* (見える), meaning “to be visible” or “to be seen.” It reflects the idea behind the tool: coding agents can write the code, but their changes should remain visible to—and reviewed by—a human before they are committed.
+
+## How it works
+
+miel bets on one opinionated workflow: **the agent does not stage or commit while addressing a review. After approval, the human decides who performs git operations.**
+
+```
+agent edits the working tree (no commits)
+  ↓
+miel shows all uncommitted changes (HEAD vs working tree + untracked)
+  ↓
+optional git preparation → stage / unstage files (a)
+problem spots → comment (c) → submit (S)
+  ↓
+agent runs `miel wait` and receives the next review (or `miel review` to print the latest)
+  ↓
+agent edits → `miel done` → miel notifies you → reload (r)
+  → addressed comments become outdated → resolve (x) → submit again → …
+  ↓
+human approves the current diff (A) — review loop complete, no commit
+  ↓
+human commits, or explicitly asks the agent to commit
+```
+
+miel stores approval as a hash of the current uncommitted diff. Staging the same content does not change that hash; editing the content invalidates approval. Comments, rounds, and review history remain until HEAD changes. Existing `.miel/` state is migrated on first launch.
+
+## Install
+
+### Nix
+
+```sh
+nix run github:wtnbass/miel
+```
+
+Install `miel` on `PATH` for repeated agent use:
+
+```sh
+nix profile install github:wtnbass/miel
+```
+
+As a flake input with an overlay:
+
+```nix
+inputs.miel.url = "github:wtnbass/miel";
+
+# then either
+nixpkgs.overlays = [ inputs.miel.overlays.default ];  # provides pkgs.miel
+# or reference directly
+inputs.miel.packages.${system}.default
+```
+
+### From source
+
+```sh
+cargo install --git https://github.com/wtnbass/miel
+```
+
+## Usage
+
+Run `miel` anywhere inside a git repository to open the TUI. Agent-facing commands are:
+
+| Command | Action |
+| --- | --- |
+| `miel review` | print the latest submitted review |
+| `miel wait` | return the latest unfinished event, or wait for the next event (`--timeout SECONDS` is optional) |
+| `miel done` | complete the active review event and report whether another event is available |
+| `miel skill claude` | generate `.claude/skills/miel/SKILL.md` |
+| `miel skill codex` | generate `.codex/skills/miel/SKILL.md` |
+
+`miel wait` emits Markdown with a `miel-event` frontmatter field:
+
+- `review`: address the comments, verify the changes, run `miel done`, then wait again.
+- `approved`: end the loop. Git operations require a later explicit instruction.
+- `cancelled`: end the loop because HEAD changed before approval.
+
+The mailbox is latest-wins. A review submitted before `miel wait` is returned immediately, and multiple unclaimed reviews collapse to the newest cumulative review. An active review is redelivered until `miel done` completes it. Only one agent may wait in a repository at a time.
+
+## Keymap
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `↓` / `↑` | next / previous line |
+| `J` / `K`, `Shift+↓/↑` | next / previous hunk |
+| `Ctrl+j` / `Ctrl+k` | next / previous file |
+| `Alt+j` / `Alt+k` | next / previous comment |
+| `Ctrl+d` / `Ctrl+u` | half page down / up (cursor keeps its screen position) |
+| `Space` | page down |
+| `gg` / `G` | top / bottom |
+| `v` | start line selection |
+| `c` | comment on line / selection (on a comment: edit) |
+| `Enter` | edit comment (on a comment) |
+| `C` | file-level comment |
+| `x` | resolve / unresolve comment |
+| `d` | delete comment |
+| `e` | open cursor position in `$EDITOR` |
+| `a` | stage / unstage file |
+| `r` | reload diff |
+| `S` | submit review and wake `miel wait` |
+| `A` | approve current changes without committing |
+| `q` | quit (comments are saved; restart to resume) |
+| `?` | help |
+
+In comment input: `Enter` saves, `Shift+Enter` inserts a newline (`Alt+Enter` on terminals without the kitty keyboard protocol), `Esc` cancels.
+
+Mouse: wheel to scroll, click to move the cursor, drag to select lines, double-click to start a comment.
+
+## Files
+
+miel keeps each canonical repository path in a distinct directory under `$XDG_STATE_HOME/miel/` (or `~/.local/state/miel/`):
+
+```
+<repository-name>-<path-hash>/
+  state.json          # comments, round, session, generation, HEAD, and approval hash
+  review.md           # latest submitted review, exposed by `miel review`
+  review.1.md, …      # older rounds (higher number = older)
+  event.md            # latest review, approved, or cancelled event payload
+  event.ready.json    # event metadata and payload hash
+  backups/
+    generation-N/     # unapproved state and review history preserved on HEAD change
+```
+
+Agent-writable state lives under the system temporary directory: `agent.json` stores the active/completed cursor, `waiter.lock` enforces the single-agent rule, and `agent.done` notifies the TUI. The done marker is removed on reload or the next event.
+
+## Terminal requirements
+
+- A terminal supporting the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (Ghostty, kitty, WezTerm, foot, …) is recommended — required for `Ctrl+j/k` and `Shift+Enter`. Everything else works without it.
+- On macOS, `Alt+j/k` needs the terminal's "option as alt" setting (e.g. `macos-option-as-alt` in Ghostty).
+- True color (24-bit) support for syntax highlighting.
+
+## Status
+
+Pre-release, under active dogfooding. See the [current design](docs/design.md), [architecture decisions](docs/adr/README.md), and [open work](docs/issue/README.md) (Japanese).

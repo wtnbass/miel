@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use git2::{Delta, DiffFindOptions, DiffOptions, ObjectType, Repository, Status, StatusOptions};
+use sha2::{Digest, Sha256};
 
 pub struct FileDiff {
     pub path: String,
@@ -14,7 +15,8 @@ pub struct FileDiff {
     pub hunks: Vec<Hunk>,
 }
 
-// ファイル単位の承認状態。git index が台帳 (design doc 決定 4)
+// git index におけるファイルの状態。
+// miel の Approve とは独立した、任意の git 操作として表示する。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StageState {
     Unstaged,
@@ -28,28 +30,6 @@ pub fn open() -> Result<Repository> {
 
 pub fn head_id(repo: &Repository) -> Option<String> {
     Some(repo.head().ok()?.target()?.to_string())
-}
-
-pub fn has_staged_changes(repo: &Repository) -> Result<bool> {
-    let head_tree = match repo.head() {
-        Ok(head) => Some(head.peel_to_tree()?),
-        Err(_) => None,
-    };
-    let diff = repo.diff_tree_to_index(head_tree.as_ref(), None, None)?;
-    Ok(diff.deltas().len() > 0)
-}
-
-// staged な変更をコミットし、短縮ハッシュを返す (Approve = commit, design doc 決定 5)
-pub fn commit(repo: &Repository, message: &str) -> Result<String> {
-    let sig = repo
-        .signature()
-        .context("git user.name / user.email is not configured")?;
-    let mut index = repo.index()?;
-    let tree = repo.find_tree(index.write_tree()?)?;
-    let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let oid = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
-    Ok(oid.to_string().chars().take(7).collect())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,7 +53,7 @@ pub struct DiffLine {
     pub content: String,
 }
 
-// 未コミットの全変更 (HEAD vs working tree + untracked) を集める (design doc 決定 3)。
+// 未コミットの全変更 (HEAD vs working tree + untracked) を集める。
 pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
     let head_tree = match repo.head() {
         Ok(head) => Some(head.peel_to_tree()?),
@@ -151,6 +131,63 @@ pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
     let mut files = files.into_inner();
     annotate_stage_state(repo, &mut files)?;
     Ok(files)
+}
+
+// HEAD に対する現在の差分内容を識別する。stage 状態は意図的に含めない。
+#[allow(dead_code)] // M10 の Approve を実装するセクション 4・5 から使用する
+pub fn diff_hash(repo: &Repository, files: &[FileDiff]) -> Result<String> {
+    let mut files: Vec<&FileDiff> = files.iter().collect();
+    files.sort_by(|a, b| (&a.path, a.old_path.as_deref()).cmp(&(&b.path, b.old_path.as_deref())));
+
+    let workdir = repo.workdir().context("bare repository")?;
+    let mut hasher = Sha256::new();
+    for file in files {
+        hash_field(&mut hasher, status_name(file.status).as_bytes());
+        hash_field(&mut hasher, file.path.as_bytes());
+        hash_field(
+            &mut hasher,
+            file.old_path.as_deref().unwrap_or_default().as_bytes(),
+        );
+        hash_field(&mut hasher, &[u8::from(file.is_binary)]);
+        for hunk in &file.hunks {
+            hash_field(&mut hasher, hunk.header.as_bytes());
+            for line in &hunk.lines {
+                hash_field(&mut hasher, &[line.origin as u8]);
+                hash_field(
+                    &mut hasher,
+                    &line.old_lineno.unwrap_or_default().to_le_bytes(),
+                );
+                hash_field(
+                    &mut hasher,
+                    &line.new_lineno.unwrap_or_default().to_le_bytes(),
+                );
+                hash_field(&mut hasher, line.content.as_bytes());
+            }
+        }
+
+        // UI 用の diff 行は tab などを正規化するため、worktree の実バイト列も
+        // 入れて内容の異なる差分が同じ hash にならないようにする。
+        let path = workdir.join(&file.path);
+        if path.is_file() {
+            hash_field(&mut hasher, &std::fs::read(path)?);
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn hash_field(hasher: &mut Sha256, value: &[u8]) {
+    hasher.update(value.len().to_le_bytes());
+    hasher.update(value);
+}
+
+fn status_name(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "added",
+        FileStatus::Modified => "modified",
+        FileStatus::Deleted => "deleted",
+        FileStatus::Renamed => "renamed",
+        FileStatus::Untracked => "untracked",
+    }
 }
 
 fn annotate_stage_state(repo: &Repository, files: &mut [FileDiff]) -> Result<()> {
@@ -337,6 +374,47 @@ mod tests {
     }
 
     #[test]
+    fn diff_hash_ignores_stage_but_tracks_content() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "one\n");
+        commit_all(&repo);
+        write(&repo, "a.txt", "two\n");
+
+        let files = collect_diff(&repo).unwrap();
+        let before_stage = diff_hash(&repo, &files).unwrap();
+        toggle_stage(&repo, &files[0]).unwrap();
+        let staged = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        assert_eq!(staged, before_stage);
+
+        write(&repo, "a.txt", "three\n");
+        let changed = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        assert_ne!(changed, before_stage);
+    }
+
+    #[test]
+    fn diff_hash_distinguishes_add_delete_and_rename() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "one\n");
+        commit_all(&repo);
+        let workdir = repo.workdir().unwrap();
+
+        fs::remove_file(workdir.join("a.txt")).unwrap();
+        let deleted = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+
+        write(&repo, "a.txt", "one\n");
+        write(&repo, "new.txt", "new\n");
+        let added = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+
+        fs::remove_file(workdir.join("new.txt")).unwrap();
+        fs::rename(workdir.join("a.txt"), workdir.join("renamed.txt")).unwrap();
+        let renamed = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+
+        assert_ne!(deleted, added);
+        assert_ne!(added, renamed);
+        assert_ne!(renamed, deleted);
+    }
+
+    #[test]
     fn stage_deleted_file() {
         let (_dir, repo) = temp_repo();
         write(&repo, "a.txt", "one\n");
@@ -367,33 +445,6 @@ mod tests {
         let files = collect_diff(&repo).unwrap();
         assert_eq!(files[0].stage, StageState::Unstaged);
         assert!(matches!(files[0].status, FileStatus::Untracked));
-    }
-
-    #[test]
-    fn commit_staged_changes() {
-        let (_dir, repo) = temp_repo();
-        write(&repo, "a.txt", "one\n");
-        commit_all(&repo);
-        write(&repo, "a.txt", "two\n");
-        assert!(!has_staged_changes(&repo).unwrap());
-
-        let files = collect_diff(&repo).unwrap();
-        toggle_stage(&repo, &files[0]).unwrap();
-        assert!(has_staged_changes(&repo).unwrap());
-
-        let head_before = head_id(&repo).unwrap();
-        // libgit2 の signature はテスト環境の git config に依存するため明示設定する
-        repo.config().unwrap().set_str("user.name", "t").unwrap();
-        repo.config()
-            .unwrap()
-            .set_str("user.email", "t@example.com")
-            .unwrap();
-        let short = commit(&repo, "update a.txt").unwrap();
-        assert_eq!(short.len(), 7);
-        assert_ne!(head_id(&repo).unwrap(), head_before);
-        assert!(!has_staged_changes(&repo).unwrap());
-        let head = repo.head().unwrap().peel_to_commit().unwrap();
-        assert_eq!(head.message().unwrap(), "update a.txt");
     }
 
     #[test]

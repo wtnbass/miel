@@ -1,0 +1,162 @@
+# miel の現行設計
+
+この文書は、miel の現在の挙動と実装が守る不変条件を記録する。
+判断の理由は [ADR](adr/README.md)、利用者向けの操作説明は [README.md](../README.md) を参照する。
+
+## 目的と範囲
+
+miel は、コーディングエージェントが作った未コミットの変更を人間が確認するための diff レビュー TUI である。
+人間は差分へコメントを付け、Markdown event としてエージェントへ渡し、修正を確認してから現在の差分を明示的に Approve する。
+
+レビュー対象は、HEAD と working tree の差分に untracked ファイルを加えた未コミットの全変更である。
+コミット済みの範囲を指定してレビューする機能は持たない。
+同じリポジトリで同時に扱うエージェントは一つとする。
+
+関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md) を参照する。
+
+## git 操作と Approve
+
+stage はコミットを組み立てるための任意の git 操作であり、レビュー上の承認ではない。
+`a` はファイル単位の stage または unstage を行う。
+
+`A` は現在の未コミット差分を Approve する。
+Approve は HEAD と index を変更せず、現在の正規化済み差分の SHA-256 hash を `approved_diff_hash` として保存する。
+差分の内容が変わると承認は失効するが、stage と unstage だけでは失効しない。
+
+エージェントは review event への対応中に stage と commit を行わない。
+Approve 後に人間から明示的な依頼があった場合は、エージェントが git 操作を実行してよい。
+
+関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md) を参照する。
+
+## レビューのライフサイクル
+
+セッションは、単一のエージェントと同じ未コミット差分をレビューする一連のループである。
+最初の submit で開始し、Approve または未承認のまま HEAD が変わった時点で終了する。
+コメントがなく submit しない場合は、セッションを作成しない。
+
+ラウンドは、同じ HEAD のもとで submit するたびに増える通し番号である。
+Approve ではリセットせず、HEAD が変わったときにリセットする。
+
+Approve 後もコメント、ラウンド、レビュー履歴を残す。
+同じ HEAD で差分が変わった場合は承認だけを失効し、次の submit で新しいセッションを開始する。
+
+TUI は submit 後も終了しない。
+ファイル変更を検知したときは通知だけを表示し、人間が `r` でリロードする。
+
+## コメント
+
+コメントは diff の追加行、削除行、文脈行、連続する範囲、またはファイル全体に付けられる。
+レビュー全体への総評は独立したデータとして持たない。
+
+コメントの状態は `draft`、`open`、`outdated`、`resolved` の四つである。
+draft は submit で open になる。
+リロード時に対象行が変化した open コメントは outdated になる。
+outdated は自動で解決せず、人間が修正を確認して resolve する。
+resolved は折りたたんで表示し、次の submit で active state から削除する。
+
+各 review event には、open と outdated の全コメントを含める。
+以前のラウンドから残るコメントには、持ち越し元のラウンドを記載する。
+
+## agent event protocol
+
+TUI は `review`、`approved`、`cancelled` の Markdown event を発行する。
+`miel wait` は未完了の event を stdout へ返し、event がなければ次の event まで待機する。
+`miel review` は skill を使わないエージェントや人間の確認用に最新の review を表示する。
+
+review event を受け取ったエージェントは、修正と検証を終えてから `miel done` を実行する。
+approved と cancelled は terminal event であり、返した時点で完了する。
+
+event は単調増加する generation で識別する。
+セッション内の review event は session ID と round を持つ。
+payload を先に保存し、hash を含む ready manifest を atomic rename で公開する。
+
+mailbox は latest-wins とする。
+未処理の review が複数あれば、累積内容を持つ最新世代だけを返す。
+処理中の review は `miel done` まで再配信し、その間に届いた次の review または terminal event は完了後に返す。
+同一リポジトリで二つ目の waiter はエラーにする。
+
+関連する判断は [ADR 0003](adr/0003-use-a-latest-wins-markdown-mailbox.md) を参照する。
+
+## 保存場所と寿命
+
+レビュー状態は、canonical worktree path から作る repository key ごとに XDG state へ保存する。
+repository key はリポジトリ名と path hash を組み合わせ、同名リポジトリの衝突を避ける。
+
+主な XDG state は次のとおりである。
+
+```text
+<repository-key>/
+  state.json
+  review.md
+  review.1.md, ...
+  event.md
+  event.ready.json
+  backups/
+    generation-N/
+```
+
+エージェントが書き込む cursor、waiter lock、done marker は system temporary directory の `miel/<repository-key>/` に置く。
+これにより、sandbox 内のエージェントが XDG state を直接編集せずに済む。
+
+旧 `.miel/` の状態は、最初の TUI 起動時に XDG state へ移行する。
+
+関連する判断は [ADR 0004](adr/0004-store-runtime-state-outside-the-repository.md) を参照する。
+
+## HEAD 変更時の整理
+
+`state.json` に保存した HEAD と現在の HEAD が異なる場合は、コメント、ラウンド、セッション、承認 hash、active なレビュー履歴を整理する。
+Approve 済みなら backup を作らずに削除する。
+Approve 前なら state とレビュー履歴を generation ごとの backup へ退避し、処理中または待機中のエージェントへ cancelled event を返す。
+generation の単調増加値はリセットしない。
+
+backup の保存数または保存期間を制限する prune は未実装である。
+追跡状況は [backlog](issue/backlog-runtime.md) を参照する。
+
+関連する判断は [ADR 0005](adr/0005-clean-up-review-state-when-head-changes.md) を参照する。
+
+## TUI
+
+実装は Rust、ratatui、git2、syntect を使用する。
+diff は unified 形式で表示し、syntax highlight と行内差分を強調する。
+UI 文言は英語とし、キーバインドは vim 風の固定とする。
+詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
+
+コメント入力は TUI 内にインラインで展開する。
+確定は `Enter`、改行は `Shift+Enter` または `Alt+Enter`、キャンセルは `Esc` とする。
+入力中は端末の実カーソルを入力位置へ置き、IME の preedit 表示を支える。
+
+マウスはスクロール、行選択、範囲選択、コメント開始の補助入力として扱う。
+入力中と確認 dialog の表示中はマウス操作を無視する。
+
+## project skill
+
+`miel skill claude` は `.claude/skills/miel/SKILL.md` を生成し、`.claude/settings.json` の permission allow-list に必要な miel コマンドを追加する。
+`miel skill codex` は `.codex/skills/miel/SKILL.md` を生成する。
+
+生成する skill は、`wait`、review 対応、`done`、terminal event までの共通ループを記載する。
+同じ内容の再生成は成功し、異なる既存ファイルは `--force` がない限り保護する。
+skill はバイナリへ埋め込み、利用者の agent 設定へ自動インストールしない。
+
+関連する判断は [ADR 0006](adr/0006-generate-project-agent-skills.md) を参照する。
+
+## 配布
+
+配布経路は GitHub Releases、`cargo install`、Nix flake とする。
+Linux と macOS の release binary を GitHub Releases へ添付する。
+Nix flake は package、app、overlay、development shell を提供する。
+
+配布作業の残項目は [distribution issue](issue/distribution.md) を参照する。
+関連する判断は [ADR 0007](adr/0007-distribute-through-releases-cargo-and-nix.md) を参照する。
+
+## モジュール境界
+
+- `src/main.rs` は端末 setup、TUI event loop、agent 向け subcommand の入口を担う。
+- `src/app.rs` はアプリ状態、キー処理、Approve、HEAD 変更時の cleanup を担う。
+- `src/event.rs` は event metadata、hash、terminal event の Markdown 生成を担う。
+- `src/runtime.rs` は XDG state、event payload と manifest、agent cursor、waiter、backup を扱う。
+- `src/state.rs` はコメント、round、session、generation、承認 hash を永続化する。
+- `src/review.rs` は review event の Markdown 生成と履歴の rotation を担う。
+- `src/skill.rs` は Claude Code と Codex 用の project skill を生成する。
+- `src/ui.rs` は ratatui による描画を担う。
+- `src/git.rs` は git2 による diff 収集、stage 操作、diff hash を担う。
+

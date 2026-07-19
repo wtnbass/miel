@@ -1,0 +1,38 @@
+# Architecture Decision Records
+
+ADR は、後から見直す価値がある重要な設計判断について、背景、決定、影響、却下した代替案を残す。
+現在の挙動そのものは [design.md](../design.md) を正とする。
+
+## 一覧
+
+- [ADR 0001: 未コミットの working tree 全体をレビューする](0001-review-uncommitted-working-tree.md)
+- [ADR 0002: Approve と git 操作を分離する](0002-separate-approval-from-git-operations.md)
+- [ADR 0003: latest-wins の Markdown mailbox を使う](0003-use-a-latest-wins-markdown-mailbox.md)
+- [ADR 0004: runtime state をリポジトリ外へ保存する](0004-store-runtime-state-outside-the-repository.md)
+- [ADR 0005: HEAD 変更時に review state を整理する](0005-clean-up-review-state-when-head-changes.md)
+- [ADR 0006: project agent skill をバイナリから生成する](0006-generate-project-agent-skills.md)
+- [ADR 0007: Releases、Cargo、Nix で配布する](0007-distribute-through-releases-cargo-and-nix.md)
+
+## 状態
+
+- Proposed は提案中であり、実装の根拠にはしない。
+- Accepted は現在採用している判断である。
+- Superseded は別の ADR に置き換えられた判断である。
+- Deprecated は置き換えを定めずに廃止した判断である。
+
+既存の Accepted ADR を変更する場合は、本文を遡及的に書き換えず、新しい ADR から置き換える。
+誤字、リンク、判断を変えない補足は既存 ADR を直接修正してよい。
+
+## 旧 design doc との対応
+
+旧 `design_doc.md` の決定 1 から 21 は、次のように再編した。
+
+| 旧決定 | 移行先 |
+| --- | --- |
+| 1、9、10、11、19 | ADR 0003、ADR 0004 |
+| 2、4、5 | ADR 0002、ADR 0005 |
+| 3、17 | ADR 0001 |
+| 6、7、8、12 から 16 | `docs/design.md` の lifecycle、comment、TUI |
+| 18 | ADR 0007 |
+| 20、21 | ADR 0006 |
+

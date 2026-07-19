@@ -16,18 +16,35 @@ pub struct Entry {
     pub outdated: bool,
 }
 
-// review.md をローテーションして最新レビューを書き出す (design doc 決定 10, 11)
-pub fn write_review(mieru_dir: &Path, round: u32, entries: &[Entry]) -> Result<PathBuf> {
-    fs::create_dir_all(mieru_dir)?;
-    rotate(mieru_dir)?;
-    let has_previous = mieru_dir.join("review.1.md").exists();
-    let path = mieru_dir.join("review.md");
-    fs::write(&path, render(round, entries, has_previous))?;
+// review.md をローテーションして最新レビューを書き出す。
+pub fn write_review(
+    miel_dir: &Path,
+    generation: u64,
+    session_id: &str,
+    round: u32,
+    entries: &[Entry],
+) -> Result<PathBuf> {
+    fs::create_dir_all(miel_dir)?;
+    rotate(miel_dir)?;
+    let has_previous = miel_dir.join("review.1.md").exists();
+    let path = miel_dir.join("review.md");
+    fs::write(
+        &path,
+        render(generation, session_id, round, entries, has_previous),
+    )?;
     Ok(path)
 }
 
-fn render(round: u32, entries: &[Entry], has_previous: bool) -> String {
-    let mut out = format!("# Review (round {round})\n");
+fn render(
+    generation: u64,
+    session_id: &str,
+    round: u32,
+    entries: &[Entry],
+    has_previous: bool,
+) -> String {
+    let mut out = format!(
+        "---\nmiel-event: review\nsession: {session_id}\ngeneration: {generation}\nround: {round}\n---\n\n# Review (round {round})\n"
+    );
     let mut current_path: Option<&str> = None;
     for entry in entries {
         if current_path != Some(entry.path.as_str()) {
@@ -67,9 +84,9 @@ fn render(round: u32, entries: &[Entry], has_previous: bool) -> String {
 
     out.push_str("\n---\n");
     if has_previous {
-        out.push_str("\n過去のレビュー: @.mieru/review.1.md\n");
+        out.push_str("\n過去のレビューラウンドも履歴として保存されている。\n");
     }
-    out.push_str("\n対応後もコミット・ステージはしないこと。レビューと承認は人間が行う。\n");
+    out.push_str("\nこのレビューへの対応中は stage と commit を行わないこと。\n");
     out
 }
 
@@ -111,14 +128,16 @@ mod tests {
     #[test]
     fn renders_sections_and_quotes() {
         let entries = vec![entry("src/a.rs", "fix this\nand that")];
-        let text = render(2, &entries, false);
-        assert!(text.starts_with("# Review (round 2)\n"));
+        let text = render(9, "session-1", 2, &entries, false);
+        assert!(text.starts_with(
+            "---\nmiel-event: review\nsession: session-1\ngeneration: 9\nround: 2\n---\n\n# Review (round 2)\n"
+        ));
         assert!(text.contains("\n## src/a.rs\n"));
         assert!(text.contains("\n### src/a.rs:42-43\n"));
         assert!(text.contains("```diff\n+foo\n+bar\n```"));
         assert!(text.contains("> fix this\n> and that\n"));
         assert!(!text.contains("過去のレビュー"));
-        assert!(text.contains("対応後もコミット・ステージはしないこと"));
+        assert!(text.contains("このレビューへの対応中は stage と commit を行わないこと"));
     }
 
     #[test]
@@ -131,17 +150,17 @@ mod tests {
             carried_from: Some(1),
             outdated: false,
         }];
-        let text = render(2, &entries, true);
+        let text = render(9, "session-1", 2, &entries, true);
         assert!(text.contains("### src/a.rs (ファイル全体) — ラウンド 1 からの持ち越し"));
-        assert!(text.contains("過去のレビュー: @.mieru/review.1.md"));
+        assert!(text.contains("過去のレビューラウンドも履歴として保存"));
     }
 
     #[test]
     fn rotation_shifts_old_reviews() {
         let dir = tempfile::tempdir().unwrap();
-        write_review(dir.path(), 1, &[entry("a", "one")]).unwrap();
-        write_review(dir.path(), 2, &[entry("a", "two")]).unwrap();
-        write_review(dir.path(), 3, &[entry("a", "three")]).unwrap();
+        write_review(dir.path(), 1, "session-1", 1, &[entry("a", "one")]).unwrap();
+        write_review(dir.path(), 2, "session-1", 2, &[entry("a", "two")]).unwrap();
+        write_review(dir.path(), 3, "session-1", 3, &[entry("a", "three")]).unwrap();
 
         let latest = fs::read_to_string(dir.path().join("review.md")).unwrap();
         let one = fs::read_to_string(dir.path().join("review.1.md")).unwrap();

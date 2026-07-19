@@ -1,9 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use git2::Repository;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::runtime::Runtime;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -35,32 +36,54 @@ pub struct Comment {
 
 #[derive(Serialize, Deserialize, Default)]
 struct StateFile {
-    next_id: u64,
     #[serde(default)]
-    gitignore_prompted: bool,
-    // セッション境界の検知用。コミット(または branch 切替)で HEAD が変わったら
-    // セッション終了とみなす (design doc 決定 5)
+    next_id: u64,
+    // セッション境界の検知用。
+    // コミットまたは branch 切替で HEAD が変わったらセッション終了とみなす。
     #[serde(default)]
     head: Option<String>,
     #[serde(default)]
     round: u32,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    next_session_id: u64,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    approved_diff_hash: Option<String>,
+    #[serde(default)]
     comments: Vec<Comment>,
 }
 
-// コメントの永続ストア。すべての変更を即時に .mieru/state.json へ書く (design doc 決定 7, 9)
+// コメントの永続ストア。
+// すべての変更を XDG state の state.json へ即時に書く。
 pub struct Store {
     path: PathBuf,
     pub comments: Vec<Comment>,
     next_id: u64,
-    pub gitignore_prompted: bool,
     head: Option<String>,
     round: u32,
+    generation: u64,
+    next_session_id: u64,
+    session_id: Option<String>,
+    approved_diff_hash: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum HeadStatus {
+    Unchanged,
+    Uninitialized,
+    Changed {
+        approved: bool,
+        has_active_data: bool,
+        session_id: Option<String>,
+    },
 }
 
 impl Store {
-    pub fn load(repo: &Repository) -> Result<Store> {
-        let workdir = repo.workdir().context("bare repository")?;
-        Ok(Self::load_from(workdir.join(".mieru").join("state.json")))
+    pub fn load(runtime: &Runtime) -> Result<Store> {
+        Ok(Self::load_from(runtime.state_path()))
     }
 
     fn load_from(path: PathBuf) -> Store {
@@ -76,15 +99,22 @@ impl Store {
             path,
             comments: file.comments,
             next_id: file.next_id.max(1),
-            gitignore_prompted: file.gitignore_prompted,
             head: file.head,
             round: file.round,
+            generation: file.generation,
+            next_session_id: file.next_session_id.max(1),
+            session_id: file.session_id,
+            approved_diff_hash: file.approved_diff_hash,
         }
     }
 
-    // submit: ラウンドを進め、draft を open に昇格させる (design doc 決定 11)。
+    // submit でラウンドを進め、draft を open に昇格させる。
     // resolved は役目を終えているので削除する (履歴は review.N.md に残る)
     pub fn begin_round(&mut self) -> Result<u32> {
+        if self.session_id.is_none() {
+            self.session_id = Some(format!("session-{:016x}", self.next_session_id));
+            self.next_session_id += 1;
+        }
         self.round += 1;
         self.comments
             .retain(|c| c.status != CommentStatus::Resolved);
@@ -98,6 +128,82 @@ impl Store {
         Ok(self.round)
     }
 
+    pub fn next_generation(&mut self) -> Result<u64> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("event generation exhausted"))?;
+        self.save()?;
+        Ok(self.generation)
+    }
+
+    #[allow(dead_code)] // M10 の mailbox を実装するセクション 3 から使用する
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub fn approved_diff_hash(&self) -> Option<&str> {
+        self.approved_diff_hash.as_deref()
+    }
+
+    pub fn approve(&mut self, diff_hash: String) -> Result<Option<String>> {
+        self.approved_diff_hash = Some(diff_hash);
+        let session_id = self.session_id.take();
+        self.save()?;
+        Ok(session_id)
+    }
+
+    pub fn sync_approval(&mut self, diff_hash: &str) -> Result<bool> {
+        if self
+            .approved_diff_hash
+            .as_deref()
+            .is_some_and(|approved| approved != diff_hash)
+        {
+            self.approved_diff_hash = None;
+            self.save()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn head_status(&self, current: &Option<String>) -> HeadStatus {
+        if &self.head == current {
+            return HeadStatus::Unchanged;
+        }
+        if self.head.is_none() {
+            return HeadStatus::Uninitialized;
+        }
+        HeadStatus::Changed {
+            approved: self.approved_diff_hash.is_some(),
+            has_active_data: !self.comments.is_empty()
+                || self.round > 0
+                || self.session_id.is_some()
+                || self.approved_diff_hash.is_some(),
+            session_id: self.session_id.clone(),
+        }
+    }
+
+    pub fn adopt_head(&mut self, current: Option<String>) -> Result<()> {
+        self.head = current;
+        if self.path.exists() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_for_head(&mut self, current: Option<String>) -> Result<()> {
+        self.comments.clear();
+        self.round = 0;
+        self.session_id = None;
+        self.approved_diff_hash = None;
+        self.head = current;
+        self.save()
+    }
+
     pub fn mark_outdated(&mut self, ids: &[u64]) -> Result<()> {
         for comment in &mut self.comments {
             if ids.contains(&comment.id) {
@@ -105,26 +211,6 @@ impl Store {
             }
         }
         self.save()
-    }
-
-    // HEAD が変わっていたらセッション終了とみなしてコメントをクリアする。
-    // クリアした場合 true。旧コメントは state.json.prev に退避する(黙って捨てない)
-    pub fn sync_head(&mut self, current: Option<String>) -> Result<bool> {
-        if self.head == current {
-            return Ok(false);
-        }
-        let ending_session = self.head.is_some() && !self.comments.is_empty();
-        if ending_session {
-            let _ = fs::copy(&self.path, self.path.with_extension("json.prev"));
-            self.comments.clear();
-            self.round = 0;
-        }
-        self.head = current;
-        // まだ state ファイルがない(= 一度もコメントしていない)なら書かない
-        if self.path.exists() {
-            self.save()?;
-        }
-        Ok(ending_session)
     }
 
     pub fn add(&mut self, path: String, anchor: Anchor, body: String) -> Result<()> {
@@ -165,45 +251,23 @@ impl Store {
         self.save()
     }
 
-    pub fn mark_gitignore_prompted(&mut self) -> Result<()> {
-        self.gitignore_prompted = true;
-        self.save()
-    }
-
     fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let file = StateFile {
             next_id: self.next_id,
-            gitignore_prompted: self.gitignore_prompted,
             head: self.head.clone(),
             round: self.round,
+            generation: self.generation,
+            next_session_id: self.next_session_id,
+            session_id: self.session_id.clone(),
+            approved_diff_hash: self.approved_diff_hash.clone(),
             comments: self.comments.clone(),
         };
         fs::write(&self.path, serde_json::to_string_pretty(&file)?)?;
         Ok(())
     }
-}
-
-pub fn gitignore_has_mieru(workdir: &Path) -> bool {
-    fs::read_to_string(workdir.join(".gitignore"))
-        .map(|text| {
-            text.lines()
-                .any(|l| l.trim() == ".mieru/" || l.trim() == ".mieru")
-        })
-        .unwrap_or(false)
-}
-
-pub fn append_mieru_to_gitignore(workdir: &Path) -> Result<()> {
-    let path = workdir.join(".gitignore");
-    let mut text = fs::read_to_string(&path).unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(".mieru/\n");
-    fs::write(&path, text)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -212,7 +276,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::load_from(dir.path().join(".mieru").join("state.json"));
+        let store = Store::load_from(dir.path().join(".miel").join("state.json"));
         (dir, store)
     }
 
@@ -258,25 +322,131 @@ mod tests {
     }
 
     #[test]
-    fn sync_head_first_time_adopts_without_clearing() {
+    fn round_starts_session_and_reuses_it() {
+        let (_dir, mut store) = store();
+        assert_eq!(store.session_id(), None);
+
+        assert_eq!(store.begin_round().unwrap(), 1);
+        let session = store.session_id().unwrap().to_string();
+        assert_eq!(store.begin_round().unwrap(), 2);
+        assert_eq!(store.session_id(), Some(session.as_str()));
+
+        let reloaded = Store::load_from(store.path.clone());
+        assert_eq!(reloaded.session_id(), Some(session.as_str()));
+        assert_eq!(reloaded.round, 2);
+    }
+
+    #[test]
+    fn approve_keeps_round_and_next_submit_starts_new_session() {
+        let (_dir, mut store) = store();
+        store.add("a".into(), Anchor::File, "one".into()).unwrap();
+        store.begin_round().unwrap();
+        let first_session = store.session_id().unwrap().to_string();
+        store.approve("hash".into()).unwrap();
+
+        assert_eq!(store.round, 1);
+        assert_eq!(store.comments.len(), 1);
+        assert_eq!(store.session_id(), None);
+        assert_eq!(store.begin_round().unwrap(), 2);
+        assert_ne!(store.session_id(), Some(first_session.as_str()));
+    }
+
+    #[test]
+    fn changed_diff_invalidates_approval_without_starting_session() {
+        let (_dir, mut store) = store();
+        store.approve("hash-1".into()).unwrap();
+        assert!(!store.sync_approval("hash-1").unwrap());
+        assert!(store.sync_approval("hash-2").unwrap());
+        assert_eq!(store.approved_diff_hash(), None);
+        assert_eq!(store.session_id(), None);
+    }
+
+    #[test]
+    fn generation_is_monotonic_across_reload() {
+        let (_dir, mut store) = store();
+        assert_eq!(store.next_generation().unwrap(), 1);
+        assert_eq!(store.next_generation().unwrap(), 2);
+
+        let mut reloaded = Store::load_from(store.path.clone());
+        assert_eq!(reloaded.generation(), 2);
+        assert_eq!(reloaded.next_generation().unwrap(), 3);
+    }
+
+    #[test]
+    fn approved_diff_hash_persists() {
+        let (_dir, mut store) = store();
+        store.approve("abc123".into()).unwrap();
+
+        let reloaded = Store::load_from(store.path.clone());
+        assert_eq!(reloaded.approved_diff_hash(), Some("abc123"));
+    }
+
+    #[test]
+    fn legacy_state_gets_defaults_without_losing_review_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(
+            &path,
+            r#"{
+  "next_id": 2,
+  "head": "abc",
+  "round": 4,
+  "comments": [{
+    "id": 1,
+    "path": "a.txt",
+    "anchor": "file",
+    "body": "keep this",
+    "status": "open",
+    "round": 4
+  }]
+}"#,
+        )
+        .unwrap();
+
+        let store = Store::load_from(path);
+        assert_eq!(store.comments.len(), 1);
+        assert_eq!(store.comments[0].body, "keep this");
+        assert_eq!(store.round, 4);
+        assert_eq!(store.head.as_deref(), Some("abc"));
+        assert_eq!(store.generation(), 0);
+        assert_eq!(store.session_id(), None);
+        assert_eq!(store.approved_diff_hash(), None);
+    }
+
+    #[test]
+    fn first_head_is_adopted_without_clearing() {
         let (_dir, mut store) = store();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
         // head 未記録 (旧フォーマットや初回) では消さない
-        let cleared = store.sync_head(Some("abc".into())).unwrap();
-        assert!(!cleared);
+        let head = Some("abc".into());
+        assert_eq!(store.head_status(&head), HeadStatus::Uninitialized);
+        store.adopt_head(head).unwrap();
         assert_eq!(store.comments.len(), 1);
     }
 
     #[test]
-    fn sync_head_change_clears_and_backs_up() {
+    fn changed_head_reports_state_and_can_be_cleared() {
         let (_dir, mut store) = store();
-        store.sync_head(Some("abc".into())).unwrap();
+        store.adopt_head(Some("abc".into())).unwrap();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
+        store.begin_round().unwrap();
+        store.next_generation().unwrap();
 
-        let cleared = store.sync_head(Some("def".into())).unwrap();
-        assert!(cleared);
+        let next = Some("def".into());
+        assert_eq!(
+            store.head_status(&next),
+            HeadStatus::Changed {
+                approved: false,
+                has_active_data: true,
+                session_id: Some("session-0000000000000001".into()),
+            }
+        );
+        store.clear_for_head(next).unwrap();
         assert!(store.comments.is_empty());
-        assert!(store.path.with_extension("json.prev").exists());
+        assert_eq!(store.round, 0);
+        assert_eq!(store.session_id(), None);
+        assert_eq!(store.approved_diff_hash(), None);
+        assert_eq!(store.generation(), 1);
 
         // 再読込しても消えたまま
         let reloaded = Store::load_from(store.path.clone());
@@ -284,35 +454,26 @@ mod tests {
     }
 
     #[test]
-    fn sync_head_same_is_noop() {
+    fn same_head_is_unchanged() {
         let (_dir, mut store) = store();
-        store.sync_head(Some("abc".into())).unwrap();
+        store.adopt_head(Some("abc".into())).unwrap();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        let cleared = store.sync_head(Some("abc".into())).unwrap();
-        assert!(!cleared);
+        assert_eq!(
+            store.head_status(&Some("abc".into())),
+            HeadStatus::Unchanged
+        );
         assert_eq!(store.comments.len(), 1);
     }
 
     #[test]
     fn corrupt_state_is_preserved_as_backup() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".mieru").join("state.json");
+        let path = dir.path().join(".miel").join("state.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "not json").unwrap();
 
         let store = Store::load_from(path.clone());
         assert!(store.comments.is_empty());
         assert!(path.with_extension("json.corrupt").exists());
-    }
-
-    #[test]
-    fn gitignore_append_and_detect() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!gitignore_has_mieru(dir.path()));
-        std::fs::write(dir.path().join(".gitignore"), "/target").unwrap();
-        append_mieru_to_gitignore(dir.path()).unwrap();
-        assert!(gitignore_has_mieru(dir.path()));
-        let text = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
-        assert_eq!(text, "/target\n.mieru/\n");
     }
 }

@@ -1,12 +1,19 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, Confirm, Row};
 use crate::git::{FileDiff, FileStatus, StageState};
+use crate::highlight;
 use crate::state::{Comment, CommentStatus};
+
+const ADD_BG: Color = Color::Rgb(0, 45, 0);
+const ADD_EMPH_BG: Color = Color::Rgb(0, 95, 0);
+const DEL_BG: Color = Color::Rgb(70, 0, 0);
+const DEL_EMPH_BG: Color = Color::Rgb(135, 0, 10);
+const FILE_HEADER_BG: Color = Color::Rgb(40, 46, 58);
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main_area, status_area] =
@@ -22,83 +29,78 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_status_line(frame, app, status_area);
 
-    if let Some(buffer) = &app.commit_input {
-        draw_commit_input(frame, buffer);
-    }
     if app.show_help {
         draw_help(frame);
     }
 }
 
-fn draw_commit_input(frame: &mut Frame, buffer: &str) {
-    let body: Vec<&str> = buffer.split('\n').collect();
-    let width: u16 = 64;
-    let height = body.len() as u16 + 3;
-    let area = centered(frame.area(), width, height);
-    frame.render_widget(Clear, area);
-
-    let mut lines: Vec<Line> = body
-        .iter()
-        .map(|text| Line::from(text.to_string()))
-        .collect();
-    lines.push(Line::from("Enter commit · Shift+Enter newline · Esc cancel").dim());
-    frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" commit message ")),
-        area,
-    );
-
-    // IME のプリエディットが入力位置に出るよう端末カーソルを置く
-    let last_width = Line::from(body[body.len() - 1]).width() as u16;
-    frame.set_cursor_position((
-        area.x + 1 + last_width.min(width.saturating_sub(2)),
-        area.y + 1 + body.len() as u16 - 1,
-    ));
-}
+// カーソルの上下に保つ余白行数 (vim / helix の scrolloff 相当)
+const SCROLL_OFF: usize = 5;
 
 fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let height = area.height as usize;
     app.viewport_height = height;
-    if app.cursor < app.scroll {
-        app.scroll = app.cursor;
+    let off = SCROLL_OFF.min(height.saturating_sub(1) / 2);
+    if app.cursor < app.scroll + off {
+        app.scroll = app.cursor.saturating_sub(off);
     }
-    if app.cursor >= app.scroll + height {
-        app.scroll = app.cursor + 1 - height;
+    if app.cursor + off >= app.scroll + height {
+        app.scroll = app.cursor + off + 1 - height;
     }
+    // バッファ末尾を超えてスクロールしない (画面を埋められる範囲に収める)
+    app.scroll = app.scroll.min(app.rows.len().saturating_sub(height));
 
     // 現在ファイルのヘッダが画面外に出ていたら最上行に固定表示する
     let sticky = !matches!(app.rows[app.scroll], Row::File(_));
     if sticky && app.cursor >= app.scroll + height - 1 {
         app.scroll += 1;
     }
+    app.last_sticky = sticky;
     let content_height = height - usize::from(sticky);
+
+    // 可視範囲のファイルだけ遅延ハイライトする(巨大 diff の起動を軽く保つ)
+    let visible_end = (app.scroll + content_height).min(app.rows.len());
+    let visible_files: Vec<usize> = app.rows[app.scroll..visible_end]
+        .iter()
+        .map(Row::file_index)
+        .collect();
+    for file in visible_files {
+        app.ensure_highlight(file);
+    }
 
     let selection = app.selection_range();
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     if sticky {
         let file = app.rows[app.scroll].file_index();
-        lines.push(file_header(&app.files[file]));
+        lines.push(file_header(&app.files[file], area.width));
     }
-    lines.extend(
-        app.rows
-            .iter()
-            .enumerate()
-            .skip(app.scroll)
-            .take(content_height)
-            .map(|(idx, row)| {
-                let mut line = render_row(app, row);
-                let selected = selection.is_some_and(|(start, end)| idx >= start && idx <= end)
-                    && matches!(row, Row::Line(..));
-                if selected {
-                    line = line.on_dark_gray();
-                }
-                if idx == app.cursor {
-                    line = line.reversed();
-                }
-                line
-            }),
-    );
+    let rows_snapshot: Vec<(usize, Row)> = app
+        .rows
+        .iter()
+        .enumerate()
+        .skip(app.scroll)
+        .take(content_height)
+        .map(|(idx, row)| (idx, *row))
+        .collect();
+    lines.extend(rows_snapshot.into_iter().map(|(idx, row)| {
+        let selected = selection.is_some_and(|(start, end)| idx >= start && idx <= end)
+            && matches!(row, Row::Line(..));
+        // 選択中はシンタックス背景をやめて選択色を優先する
+        let mut line = render_row(app, &row, selected, area.width);
+        // カーソル・選択のハイライトも全幅で塗る
+        if selected || idx == app.cursor {
+            line = pad_line(line, area.width);
+        }
+        if selected {
+            line = line.on_dark_gray();
+        }
+        if idx == app.cursor {
+            line = line.reversed();
+        }
+        line
+    }));
 
-    // コメント入力欄はカーソル行の直下にインライン展開する (design doc 決定 12)
+    // コメント入力欄はカーソル行の直下にインライン展開する。
     if let Some(input) = &app.input {
         let at = (app.cursor - app.scroll + usize::from(sticky) + 1).min(lines.len());
         let body: Vec<&str> = input.buffer.split('\n').collect();
@@ -136,9 +138,17 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_row(app: &App, row: &Row) -> Line<'static> {
+fn pad_line(mut line: Line<'static>, width: u16) -> Line<'static> {
+    let used = line.width();
+    if used < width as usize {
+        line.push_span(Span::from(" ".repeat(width as usize - used)));
+    }
+    line
+}
+
+fn render_row(app: &App, row: &Row, plain: bool, width: u16) -> Line<'static> {
     match *row {
-        Row::File(f) => file_header(&app.files[f]),
+        Row::File(f) => file_header(&app.files[f], width),
         Row::Hunk(f, h) => Line::from(app.files[f].hunks[h].header.clone().cyan().dim()),
         Row::CommentHeader {
             comment, matched, ..
@@ -152,25 +162,71 @@ fn render_row(app: &App, row: &Row) -> Line<'static> {
                 .to_string();
             Line::from(vec!["  ┃ ".blue(), Span::from(body)])
         }
-        Row::Line(f, h, l) => {
-            let line = &app.files[f].hunks[h].lines[l];
-            let lineno = |n: Option<u32>| match n {
-                Some(n) => format!("{n:>4}"),
-                None => "    ".into(),
-            };
-            let gutter = format!("{} {} ", lineno(line.old_lineno), lineno(line.new_lineno));
-            let body = format!("{}{}", line.origin, line.content);
-            let spans = match line.origin {
-                '+' => vec![gutter.dim(), body.green()],
-                '-' => vec![gutter.dim(), body.red()],
-                _ => vec![gutter.dim(), Span::from(body)],
-            };
-            Line::from(spans)
-        }
+        Row::Line(f, h, l) => diff_line(app, f, h, l, plain, width),
     }
 }
 
-fn file_header(file: &FileDiff) -> Line<'static> {
+fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -> Line<'static> {
+    let line = &app.files[f].hunks[h].lines[l];
+    let lineno = |n: Option<u32>| match n {
+        Some(n) => format!("{n:>4}"),
+        None => "    ".into(),
+    };
+    let gutter = format!("{} {} ", lineno(line.old_lineno), lineno(line.new_lineno));
+    let highlight = (!plain).then(|| app.highlights.get(&f)).flatten();
+    // 背景色は行番号ガターから行末まで全幅で塗る
+    let (base_bg, emph_bg) = match line.origin {
+        '+' if highlight.is_some() => (Some(ADD_BG), Some(ADD_EMPH_BG)),
+        '-' if highlight.is_some() => (Some(DEL_BG), Some(DEL_EMPH_BG)),
+        _ => (None, None),
+    };
+    let with_bg = |span: Span<'static>| match base_bg {
+        Some(bg) => span.bg(bg),
+        None => span,
+    };
+    let origin = match line.origin {
+        '+' => "+".green(),
+        '-' => "-".red(),
+        _ => " ".into(),
+    };
+
+    let mut spans = vec![with_bg(gutter.dim()), with_bg(origin)];
+    let fill_bg = base_bg;
+    match highlight {
+        Some(file_highlight) => {
+            let emph = file_highlight.emphasis[h].get(&l).copied();
+            let plain_spans;
+            let styled = match &file_highlight.lines {
+                Some(lines) => &lines[h][l],
+                None => {
+                    plain_spans = vec![(Color::Reset, line.content.clone())];
+                    &plain_spans
+                }
+            };
+            spans.extend(highlight::decorate(styled, emph, base_bg, emph_bg));
+        }
+        None => spans.push(match line.origin {
+            '+' => line.content.clone().green(),
+            '-' => line.content.clone().red(),
+            _ => Span::from(line.content.clone()),
+        }),
+    }
+
+    let mut rendered = Line::from(spans);
+    // 追加/削除の背景色は行末まで全幅で塗る
+    if let Some(bg) = fill_bg {
+        let used = rendered.width();
+        if used < width as usize {
+            rendered.push_span(Span::styled(
+                " ".repeat(width as usize - used),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+    rendered
+}
+
+fn file_header(file: &FileDiff, width: u16) -> Line<'static> {
     let (label, styled_path) = match file.status {
         FileStatus::Added => ("A", file.path.clone().green()),
         FileStatus::Untracked => ("A", format!("{} (untracked)", file.path).green()),
@@ -186,7 +242,7 @@ fn file_header(file: &FileDiff) -> Line<'static> {
         ),
         FileStatus::Modified => ("M", file.path.clone().yellow()),
     };
-    let mut spans = vec![Span::from(format!("{label} ")).bold(), styled_path.bold()];
+    let mut spans = vec![Span::from(format!(" {label} ")).bold(), styled_path.bold()];
     if file.is_binary {
         spans.push(" (binary)".dim());
     }
@@ -195,7 +251,8 @@ fn file_header(file: &FileDiff) -> Line<'static> {
         StageState::Partial => spans.push("  ± partially staged".yellow()),
         StageState::Unstaged => {}
     }
-    Line::from(spans)
+    // 全幅のバーとして描く (ファイルの区切りを視覚的に立てる)
+    pad_line(Line::from(spans), width).style(Style::default().bg(FILE_HEADER_BG))
 }
 
 fn comment_header(comment: &Comment, matched: bool) -> Line<'static> {
@@ -222,16 +279,13 @@ fn comment_header(comment: &Comment, matched: bool) -> Line<'static> {
 fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     let left = if let Some(confirm) = &app.confirm {
         let prompt = match confirm {
-            Confirm::StageWithComments { .. } => {
-                " file has unresolved comments — stage anyway? (y/n) "
-            }
-            Confirm::CommitWithComments => " unresolved comments remain — commit anyway? (y/n) ",
+            Confirm::ApproveWithComments => " unresolved comments remain — approve anyway? (y/n) ",
         };
         Line::from(prompt.yellow())
-    } else if app.commit_input.is_some() {
-        Line::from(" Enter commit · Shift+Enter newline · Esc cancel ").dim()
     } else if let Some(message) = &app.status_message {
         Line::from(format!(" {message} ").yellow())
+    } else if app.fs_changed && app.input.is_none() {
+        Line::from(" changes detected — press r to reload ".yellow())
     } else if app.input.is_some() {
         Line::from(" Enter save · Shift+Enter newline · Esc cancel ").dim()
     } else if app.select_anchor.is_some() {
@@ -245,6 +299,9 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     let mut right: Vec<Span> = Vec::new();
     if let Some((current, total)) = app.file_position() {
         right.push(format!("file {current}/{total} ").dim());
+    }
+    if app.store.approved_diff_hash().is_some() {
+        right.push("approved ".green().bold());
     }
     right.push(if app.kitty_protocol {
         "kitty ok".green()
@@ -263,7 +320,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_help(frame: &mut Frame) {
     let lines = vec![
-        Line::from("j / k          next / prev line"),
+        Line::from("j / k / ↓ / ↑  next / prev line"),
         Line::from("J / K          next / prev hunk"),
         Line::from("Ctrl+j / k     next / prev file"),
         Line::from("gg / G         top / bottom"),
@@ -278,7 +335,8 @@ fn draw_help(frame: &mut Frame) {
         Line::from("d              delete comment"),
         Line::from("Alt+j / k      next / prev comment"),
         Line::from("S              submit review"),
-        Line::from("A              commit staged (Approve)"),
+        Line::from("A              approve current changes"),
+        Line::from("e              open in $EDITOR"),
         Line::from("r              reload"),
         Line::from("q              quit"),
         Line::from("? / Esc        toggle / close help"),
