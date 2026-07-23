@@ -136,7 +136,52 @@ fn allow_claude_permissions(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+
+    fn skill_frontmatter(skill: &str) -> BTreeMap<&str, &str> {
+        let content = skill.strip_prefix("---\n").expect("YAML frontmatter start");
+        let (frontmatter, body) = content.split_once("\n---\n").expect("YAML frontmatter end");
+        assert!(!body.trim().is_empty(), "skill body is empty");
+
+        frontmatter
+            .lines()
+            .map(|line| line.split_once(": ").expect("frontmatter key-value pair"))
+            .collect()
+    }
+
+    #[test]
+    fn bundled_skill_has_valid_frontmatter_and_review_triggers() {
+        let frontmatter = skill_frontmatter(SKILL);
+        assert_eq!(
+            frontmatter.keys().copied().collect::<Vec<_>>(),
+            vec!["description", "name"]
+        );
+
+        let name = frontmatter["name"];
+        assert_eq!(name, "miel");
+        assert!(name.len() <= 64);
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        );
+        assert!(!name.starts_with('-') && !name.ends_with('-') && !name.contains("--"));
+
+        let description = frontmatter["description"];
+        assert!(!description.is_empty() && description.len() <= 1024);
+        assert!(!description.contains(['<', '>']));
+        assert!(description.contains("explicitly asks to review changes with miel"));
+        assert!(description.contains("wait for or monitor miel review events"));
+        assert!(description.contains("Do not use it merely because"));
+        assert!(description.contains("repository or project is named miel"));
+    }
+
+    #[test]
+    fn checked_in_codex_skill_matches_bundle() {
+        let codex_skill = include_str!("../.codex/skills/miel/SKILL.md");
+        assert_eq!(codex_skill, SKILL);
+    }
 
     #[test]
     fn installs_for_claude_and_codex() {

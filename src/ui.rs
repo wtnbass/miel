@@ -519,7 +519,15 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use git2::Repository;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
+
     use super::*;
+    use crate::git::{DiffLine, Hunk};
+    use crate::runtime::Runtime;
+    use crate::state::{Anchor, Store};
 
     fn text(spans: &[Span<'_>]) -> String {
         spans.iter().map(|span| span.content.as_ref()).collect()
@@ -527,6 +535,51 @@ mod tests {
 
     fn line_text(line: &Line<'_>) -> String {
         text(&line.spans)
+    }
+
+    fn rendering_app(comment: Option<&str>) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let runtime = Runtime::for_workdir(dir.path(), &dir.path().join("state-home")).unwrap();
+        let mut store = Store::load(&runtime).unwrap();
+        if let Some(body) = comment {
+            store
+                .add("a.txt".into(), Anchor::File, body.into())
+                .unwrap();
+        }
+        let files = vec![FileDiff {
+            path: "a.txt".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            is_binary: false,
+            hunks: vec![Hunk {
+                header: "@@ -1 +1 @@".into(),
+                lines: vec![DiffLine {
+                    origin: '+',
+                    old_lineno: None,
+                    new_lineno: Some(1),
+                    content: "changed".into(),
+                }],
+            }],
+        }];
+        let app = App::new(false, repo, runtime, files, store);
+        (dir, app)
+    }
+
+    fn buffer_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content()
+            .chunks(width)
+            .map(|line| {
+                line.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]
@@ -575,6 +628,55 @@ mod tests {
         assert_eq!(line_text(&lines[1]), "  ┃ う");
         assert_eq!(cursor_row, 1);
         assert_eq!(cursor_col, 6);
+    }
+
+    #[test]
+    fn draw_wraps_saved_comment_at_30_and_20_columns() {
+        let (_dir, mut app) = rendering_app(Some("abcdefghijklmnopqrstuvwxyz0123456789"));
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let wide = buffer_lines(&terminal);
+        assert!(
+            wide.iter()
+                .any(|line| line == "  ┃ abcdefghijklmnopqrstuvwxyz")
+        );
+        assert!(wide.iter().any(|line| line == "  ┃ 0123456789"));
+
+        terminal.backend_mut().resize(20, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let narrow = buffer_lines(&terminal);
+        assert!(narrow.iter().any(|line| line == "  ┃ abcdefghijklmnop"));
+        assert!(narrow.iter().any(|line| line == "  ┃ qrstuvwxyz012345"));
+        assert!(narrow.iter().any(|line| line == "  ┃ 6789"));
+    }
+
+    #[test]
+    fn draw_resize_keeps_selected_row_and_moves_input_cursor_to_visual_end() {
+        let (_dir, mut app) = rendering_app(None);
+        app.input = Some(InputState {
+            target_path: "a.txt".into(),
+            target_anchor: Anchor::File,
+            buffer: "abcdefghijklmnopqrstuvwxyz".into(),
+            editing: None,
+        });
+        let selected = app.rows[app.cursor];
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(app.rows[app.cursor] == selected);
+        assert!(terminal.backend().cursor_visible());
+        assert_eq!(terminal.backend().cursor_position(), Position::new(29, 2));
+
+        terminal.backend_mut().resize(20, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(app.rows[app.cursor] == selected);
+        assert_eq!(terminal.backend().cursor_position(), Position::new(14, 3));
+        let narrow = buffer_lines(&terminal);
+        assert!(narrow.iter().any(|line| line == "  ┃ abcdefghijklmnop"));
+        assert!(narrow.iter().any(|line| line == "  ┃ qrstuvwxyz"));
     }
 
     #[test]

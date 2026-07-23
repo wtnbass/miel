@@ -1,9 +1,11 @@
 ---
 name: miel
-description: Coordinate the miel human review loop for code changes. Use this skill whenever the user mentions miel, asks you to wait for or address a miel review, says they submitted or approved a review, or wants an agent to remain available while they review changes in another pane.
+description: Coordinate the miel human review loop for code changes. Use this skill when the user explicitly asks to review changes with miel, wait for or monitor miel review events, address a submitted miel review, or continue until the review is approved or cancelled. Do not use it merely because the repository or project is named miel, the user mentions miel generally, or code changes are being made in miel.
 ---
 
 # Miel review loop
+
+Start this loop only when the user has explicitly asked to use miel for review or to monitor its review events.
 
 Use miel's commands as the protocol boundary. Do not edit miel's XDG state, event files, review history, temporary cursor, or done marker directly.
 
