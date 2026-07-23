@@ -12,6 +12,8 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0005: HEAD 変更時に review state を整理する](0005-clean-up-review-state-when-head-changes.md)
 - [ADR 0006: project agent skill をバイナリから生成する](0006-generate-project-agent-skills.md)
 - [ADR 0007: Releases、Cargo、Nix で配布する](0007-distribute-through-releases-cargo-and-nix.md)
+- [ADR 0008: 明示フラグによる user-level skill install を許可する](0008-support-opt-in-user-level-skill-install.md)
+- [ADR 0009: index 操作を除き、ファイルを折り畳めるようにする](0009-remove-index-controls-and-add-file-folding.md)
 
 ## 状態
 
@@ -35,4 +37,3 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 | 6、7、8、12 から 16 | `docs/design.md` の lifecycle、comment、TUI |
 | 18 | ADR 0007 |
 | 20、21 | ADR 0006 |
-

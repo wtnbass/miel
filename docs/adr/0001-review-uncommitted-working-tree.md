@@ -3,6 +3,9 @@
 - 状態: Accepted
 - 決定日: 2026-07-19
 
+index 状態を補助情報として表示する決定は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) が置き換えた。
+未コミットの working tree 全体をレビューする境界は引き続き有効である。
+
 ## 背景
 
 miel には、エージェントが作った変更のうち、人間がこれから commit する内容を一つの画面で確認できる境界が必要である。
@@ -28,4 +31,3 @@ Approve する差分の境界は常に一意になる。
 - 全表示と staged 省略を切り替える案は、初期の操作 model を複雑にするため却下した。
 - branch 全体を表示する案は、未コミット差分の承認境界を失うため却下した。
 - git CLI の出力を parse する案は、process 起動と version 差への依存を増やすため却下した。
-

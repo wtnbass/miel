@@ -3,6 +3,9 @@
 - 状態: Accepted
 - 決定日: 2026-07-22
 
+TUI 内に stage と unstage の操作を残す前提は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) が置き換えた。
+Approve と git 操作を分離する決定は引き続き有効である。
+
 ## 背景
 
 stage や commit をレビュー完了の条件にすると、人間はレビューと git 履歴の確定を同時に判断しなければならない。
@@ -30,4 +33,3 @@ Approve 後の commit は、人間が行うことも、改めてエージェン�
 - stage をファイル単位の承認とみなす案は、index の用途とレビュー状態が混ざるため却下した。
 - ファイルごとの承認を永続化する案は、個別 hash と失効処理が必要になるため却下した。
 - commit の検知だけで approved event を発行する案は、commit 前にレビューを終える運用を表せないため却下した。
-

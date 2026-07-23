@@ -12,21 +12,21 @@ miel は、コーディングエージェントが作った未コミットの変
 コミット済みの範囲を指定してレビューする機能は持たない。
 同じリポジトリで同時に扱うエージェントは一つとする。
 
-関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md) を参照する。
+関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md)、[ADR 0009](adr/0009-remove-index-controls-and-add-file-folding.md) を参照する。
 
 ## git 操作と Approve
 
-stage はコミットを組み立てるための任意の git 操作であり、レビュー上の承認ではない。
-`a` はファイル単位の stage または unstage を行う。
+TUI は git index の状態を表示せず、stage、unstage、commit を行わない。
+レビュー対象は index の状態にかかわらず、HEAD と working tree の全差分とする。
 
 `A` は現在の未コミット差分を Approve する。
 Approve は HEAD と index を変更せず、現在の正規化済み差分の SHA-256 hash を `approved_diff_hash` として保存する。
-差分の内容が変わると承認は失効するが、stage と unstage だけでは失効しない。
+差分の内容が変わると承認は失効するが、index の状態だけが変わっても失効しない。
 
 エージェントは review event への対応中に stage と commit を行わない。
 Approve 後に人間から明示的な依頼があった場合は、エージェントが git 操作を実行してよい。
 
-関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md) を参照する。
+関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md)、[ADR 0009](adr/0009-remove-index-controls-and-add-file-folding.md) を参照する。
 
 ## レビューのライフサイクル
 
@@ -121,6 +121,11 @@ diff は unified 形式で表示し、syntax highlight と行内差分を強調�
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 
+`h` と `l` は行番号の gutter を固定したまま、diff 本文を一列ずつ左右へスクロールする。
+ファイルはヘッダを残して折り畳める。
+折り畳みは TUI セッション内の表示状態であり、ファイル単位の承認状態ではない。
+リロードでは内容が同じファイルの折り畳みを維持し、内容が変わったファイルを展開する。
+
 コメント入力は TUI 内にインラインで展開する。
 確定は `Enter`、改行は `Shift+Enter` または `Alt+Enter`、キャンセルは `Esc` とする。
 入力中は端末の実カーソルを入力位置へ置き、IME の preedit 表示を支える。
@@ -135,9 +140,13 @@ UI 文言は英語とし、キーバインドは vim 風の固定とする。
 
 生成する skill は、`wait`、review 対応、`done`、terminal event までの共通ループを記載する。
 同じ内容の再生成は成功し、異なる既存ファイルは `--force` がない限り保護する。
-skill はバイナリへ埋め込み、利用者の agent 設定へ自動インストールしない。
+skill はバイナリへ埋め込み、既定では利用者の agent 設定へ自動インストールしない。
 
-関連する判断は [ADR 0006](adr/0006-generate-project-agent-skills.md) を参照する。
+`--user` を指定すると、生成先を repository workdir ではなく `$HOME` にする。
+`miel skill claude --user` は `~/.claude/skills/miel/SKILL.md` と `~/.claude/settings.json` を、`miel skill codex --user` は `~/.codex/skills/miel/SKILL.md` を生成する。
+これにより、リポジトリごとに `miel skill` を打たずに全リポジトリで review loop を使える。
+
+関連する判断は [ADR 0006](adr/0006-generate-project-agent-skills.md)、[ADR 0008](adr/0008-support-opt-in-user-level-skill-install.md) を参照する。
 
 ## 配布
 
@@ -158,5 +167,4 @@ Nix flake は package、app、overlay、development shell を提供する。
 - `src/review.rs` は review event の Markdown 生成と履歴の rotation を担う。
 - `src/skill.rs` は Claude Code と Codex 用の project skill を生成する。
 - `src/ui.rs` は ratatui による描画を担う。
-- `src/git.rs` は git2 による diff 収集、stage 操作、diff hash を担う。
-
+- `src/git.rs` は git2 による diff 収集と diff hash を担う。

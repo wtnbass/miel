@@ -8,23 +8,11 @@
 挙動を変える場合は `docs/design.md` を更新し、利用者向けの変更なら `README.md` も更新する。
 既存の設計判断を変更する場合は、新しい ADR で以前の ADR を置き換える。
 
-## アーキテクチャ
-
-- `src/main.rs`：端末セットアップ、TUI イベントループ、agent 向けサブコマンドの入口。
-- `src/app.rs`：アプリ状態、キー処理、Approve、HEAD 変更時の cleanup。
-- `src/event.rs`：review、approved、cancelled の metadata、hash、terminal event の Markdown。
-- `src/runtime.rs`：XDG state、event payload と manifest、agent cursor、waiter、backup。
-- `src/state.rs`：コメント、round、session、generation、approved diff hash の永続化。
-- `src/review.rs`：review event の Markdown 生成とレビュー履歴のローテーション。
-- `src/skill.rs`：Claude Code と Codex 用のプロジェクト skill 生成。Claude 向けには `.claude/settings.json` の permission allow-list も併せてマージする。
-- `src/ui.rs`：ratatui 描画、sticky ファイルヘッダ、stage 表示、Approve 状態、ステータスライン。
-- `src/git.rs`：git2 による diff 収集、stage 操作、diff hash。
-  `Repository` は必ず引数で受け取る。
-  テストが並列実行されるため、関数内の repository discovery と cwd 依存は禁止する。
-
 ## 規約
 
 - UI 文言は英語、ドキュメント、コミットメッセージ、コードコメントは日本語とする。
+- git repository を扱う関数は `Repository` を引数で受け取り、関数内で repository discovery を行わない。
+- テストが並列実行されるため、current working directory に依存しない。
 - review event の対応中は stage と commit を行わない。
 - approved event の後は、人間から明示的に依頼された場合だけ agent が git 操作を行える。
 - コミットは意図の単位で分割し、prefix なしの日本語メッセージにする（git-commit スキルの規約に従う）。
@@ -44,5 +32,6 @@ TUI の実行には pty が必要。CI やエージェントからは:
 - git 操作の検証はキャプチャより `git status --short` の前後比較が確実
 - テスト用リポジトリは scratchpad に作る。このリポジトリの working tree を汚さない
 - `A` は HEAD と index を変更せず、approved event と `approved_diff_hash` だけを更新する。
-- `a` は stage と unstage だけを行い、コメントや Approve 状態を直接変更しない。
+- `z` はファイル本文を折り畳むだけで、コメントや Approve 状態を変更しない。
+- `h` と `l` は行番号の gutter を固定し、diff 本文だけを左右へスクロールする。
 - `miel wait` の順序競合は、submit 前後の両方、active review 中の追加 submit、terminal event で確認する。

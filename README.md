@@ -17,7 +17,7 @@ agent edits the working tree (no commits)
   ↓
 miel shows all uncommitted changes (HEAD vs working tree + untracked)
   ↓
-optional git preparation → stage / unstage files (a)
+reviewed files → fold (z)
 problem spots → comment (c) → submit (S)
   ↓
 agent runs `miel wait` and receives the next review (or `miel review` to print the latest)
@@ -72,8 +72,8 @@ Run `miel` anywhere inside a git repository to open the TUI. Agent-facing comman
 | `miel review` | print the latest submitted review |
 | `miel wait` | return the latest unfinished event, or wait for the next event (`--timeout SECONDS` is optional) |
 | `miel done` | complete the active review event and report whether another event is available |
-| `miel skill claude` | generate `.claude/skills/miel/SKILL.md` |
-| `miel skill codex` | generate `.codex/skills/miel/SKILL.md` |
+| `miel skill claude [--user] [--force]` | generate `.claude/skills/miel/SKILL.md` (or `~/.claude/skills/miel/SKILL.md` with `--user`) |
+| `miel skill codex [--user] [--force]` | generate `.codex/skills/miel/SKILL.md` (or `~/.codex/skills/miel/SKILL.md` with `--user`) |
 
 `miel wait` emits Markdown with a `miel-event` frontmatter field:
 
@@ -93,15 +93,15 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `Alt+j` / `Alt+k` | next / previous comment |
 | `Ctrl+d` / `Ctrl+u` | half page down / up (cursor keeps its screen position) |
 | `Space` | page down |
+| `h` / `l`, `←` / `→` | scroll diff text left / right |
+| `z` / `Z` | fold current file / expand all files |
 | `gg` / `G` | top / bottom |
 | `v` | start line selection |
-| `c` | comment on line / selection (on a comment: edit) |
-| `Enter` | edit comment (on a comment) |
+| `c` / `Enter` | comment on line / selection (on a comment: edit) |
 | `C` | file-level comment |
 | `x` | resolve / unresolve comment |
 | `d` | delete comment |
 | `e` | open cursor position in `$EDITOR` |
-| `a` | stage / unstage file |
 | `r` | reload diff |
 | `S` | submit review and wake `miel wait` |
 | `A` | approve current changes without committing |
