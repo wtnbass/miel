@@ -19,8 +19,13 @@ pub enum CommentStatus {
 #[serde(rename_all = "snake_case")]
 pub enum Anchor {
     File,
-    // 引用スニペット (origin + 内容)。行番号ではなく内容照合で再アタッチする
-    Lines { snippet: Vec<String> },
+    // 引用スニペット (origin + 内容) で再アタッチする。
+    // line は照合失敗時の表示位置だけに使い、既存 state では None になる。
+    Lines {
+        snippet: Vec<String>,
+        #[serde(default)]
+        line: Option<u32>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -288,6 +293,7 @@ mod tests {
                 "a.txt".into(),
                 Anchor::Lines {
                     snippet: vec!["+two".into()],
+                    line: Some(2),
                 },
                 "fix this".into(),
             )
@@ -298,6 +304,10 @@ mod tests {
         assert_eq!(reloaded.comments[0].id, 1);
         assert_eq!(reloaded.comments[0].body, "fix this");
         assert_eq!(reloaded.comments[0].status, CommentStatus::Draft);
+        assert!(matches!(
+            reloaded.comments[0].anchor,
+            Anchor::Lines { line: Some(2), .. }
+        ));
     }
 
     #[test]
@@ -394,7 +404,7 @@ mod tests {
   "comments": [{
     "id": 1,
     "path": "a.txt",
-    "anchor": "file",
+    "anchor": {"lines": {"snippet": ["+old"]}},
     "body": "keep this",
     "status": "open",
     "round": 4
@@ -406,6 +416,10 @@ mod tests {
         let store = Store::load_from(path);
         assert_eq!(store.comments.len(), 1);
         assert_eq!(store.comments[0].body, "keep this");
+        assert!(matches!(
+            store.comments[0].anchor,
+            Anchor::Lines { line: None, .. }
+        ));
         assert_eq!(store.round, 4);
         assert_eq!(store.head.as_deref(), Some("abc"));
         assert_eq!(store.generation(), 0);

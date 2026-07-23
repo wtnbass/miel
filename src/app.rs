@@ -535,10 +535,10 @@ impl App {
                     Some(anchor) => (anchor.min(self.cursor), anchor.max(self.cursor)),
                     None => (self.cursor, self.cursor),
                 };
-                if let Some((path, snippet)) = self.snippet_for_range(start, end) {
+                if let Some((path, snippet, line)) = self.snippet_for_range(start, end) {
                     self.input = Some(InputState {
                         target_path: path,
-                        target_anchor: Anchor::Lines { snippet },
+                        target_anchor: Anchor::Lines { snippet, line },
                         buffer: String::new(),
                         editing: None,
                     });
@@ -572,22 +572,30 @@ impl App {
     }
 
     // 範囲内の diff 行のうち、カーソル行と同じファイルのものだけをスニペットにする
-    fn snippet_for_range(&self, start: usize, end: usize) -> Option<(String, Vec<String>)> {
+    fn snippet_for_range(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(String, Vec<String>, Option<u32>)> {
         let file = self.rows.get(self.cursor)?.file_index();
-        let snippet: Vec<String> = self.rows[start..=end]
+        let selected: Vec<&crate::git::DiffLine> = self.rows[start..=end]
             .iter()
             .filter_map(|row| match row {
-                Row::Line(f, h, l) if *f == file => {
-                    let line = &self.files[*f].hunks[*h].lines[*l];
-                    Some(format!("{}{}", line.origin, line.content))
-                }
+                Row::Line(f, h, l) if *f == file => Some(&self.files[*f].hunks[*h].lines[*l]),
                 _ => None,
             })
             .collect();
-        if snippet.is_empty() {
+        if selected.is_empty() {
             return None;
         }
-        Some((self.files[file].path.clone(), snippet))
+        let snippet = selected
+            .iter()
+            .map(|line| format!("{}{}", line.origin, line.content))
+            .collect();
+        let line = selected
+            .last()
+            .and_then(|line| line.new_lineno.or(line.old_lineno));
+        Some((self.files[file].path.clone(), snippet, line))
     }
 
     fn save_comment(&mut self) {
@@ -783,7 +791,7 @@ impl App {
                 match (&c.anchor, file) {
                     (_, None) => true,
                     (Anchor::File, Some(_)) => false,
-                    (Anchor::Lines { snippet }, Some(file)) => {
+                    (Anchor::Lines { snippet, .. }, Some(file)) => {
                         find_snippet(file, snippet).is_none()
                     }
                 }
@@ -868,7 +876,7 @@ impl App {
             path: c.path.clone(),
             lines,
             snippet: match &c.anchor {
-                Anchor::Lines { snippet } => Some(snippet.clone()),
+                Anchor::Lines { snippet, .. } => Some(snippet.clone()),
                 Anchor::File => None,
             },
             body: c.body.clone(),
@@ -878,8 +886,8 @@ impl App {
 
         let mut entries = Vec::new();
         for file in &self.files {
-            let mut unmatched = Vec::new();
-            let mut matched: Vec<((usize, usize), Entry)> = Vec::new();
+            let mut after_header = Vec::new();
+            let mut positioned: Vec<((usize, usize), Entry)> = Vec::new();
             for c in self
                 .store
                 .comments
@@ -887,26 +895,26 @@ impl App {
                 .filter(submittable)
                 .filter(|c| c.path == file.path)
             {
-                match &c.anchor {
-                    Anchor::File => entries.push(to_entry(c, None)),
-                    Anchor::Lines { snippet } => match find_snippet(file, snippet) {
-                        Some((h, start, end)) => {
-                            let lineno = |l: usize| {
-                                let line = &file.hunks[h].lines[l];
-                                line.new_lineno.or(line.old_lineno).unwrap_or_default()
-                            };
-                            matched.push((
-                                (h, start),
-                                to_entry(c, Some((lineno(start), lineno(end)))),
-                            ));
-                        }
-                        None => unmatched.push(to_entry(c, None)),
-                    },
+                match anchor_placement(file, &c.anchor) {
+                    AnchorPlacement::Header => after_header.push(to_entry(c, None)),
+                    AnchorPlacement::Nearby { hunk, line } => {
+                        positioned.push(((hunk, line), to_entry(c, None)));
+                    }
+                    AnchorPlacement::Matched { hunk, start, end } => {
+                        let lineno = |l: usize| {
+                            let line = &file.hunks[hunk].lines[l];
+                            line.new_lineno.or(line.old_lineno).unwrap_or_default()
+                        };
+                        positioned.push((
+                            (hunk, start),
+                            to_entry(c, Some((lineno(start), lineno(end)))),
+                        ));
+                    }
                 }
             }
-            entries.extend(unmatched);
-            matched.sort_by_key(|(pos, _)| *pos);
-            entries.extend(matched.into_iter().map(|(_, e)| e));
+            entries.extend(after_header);
+            positioned.sort_by_key(|(pos, _)| *pos);
+            entries.extend(positioned.into_iter().map(|(_, e)| e));
         }
 
         // diff に無いファイルのコメント (outdated) は末尾にまとめる
@@ -1004,18 +1012,22 @@ fn build_rows(
 
         // このファイルのコメントを、行にアタッチできるものとできないものに分類する
         let mut after_header: Vec<(usize, bool)> = Vec::new();
-        let mut at_line: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        let mut at_line: HashMap<(usize, usize), Vec<(usize, bool)>> = HashMap::new();
         for (ci, comment) in comments
             .iter()
             .enumerate()
             .filter(|(_, c)| c.path == file.path)
         {
-            match &comment.anchor {
-                Anchor::File => after_header.push((ci, true)),
-                Anchor::Lines { snippet } => match find_snippet(file, snippet) {
-                    Some((h, _, end)) => at_line.entry((h, end)).or_default().push(ci),
-                    None => after_header.push((ci, false)),
-                },
+            match anchor_placement(file, &comment.anchor) {
+                AnchorPlacement::Header => {
+                    after_header.push((ci, matches!(comment.anchor, Anchor::File)));
+                }
+                AnchorPlacement::Nearby { hunk, line } => {
+                    at_line.entry((hunk, line)).or_default().push((ci, false));
+                }
+                AnchorPlacement::Matched { hunk, end, .. } => {
+                    at_line.entry((hunk, end)).or_default().push((ci, true));
+                }
             }
         }
 
@@ -1027,8 +1039,8 @@ fn build_rows(
             for l in 0..hunk.lines.len() {
                 rows.push(Row::Line(f, h, l));
                 if let Some(cis) = at_line.get(&(h, l)) {
-                    for ci in cis {
-                        push_comment_rows(&mut rows, f, *ci, true, comments, hidden);
+                    for (ci, matched) in cis {
+                        push_comment_rows(&mut rows, f, *ci, *matched, comments, hidden);
                     }
                 }
             }
@@ -1084,6 +1096,63 @@ fn find_snippet(file: &FileDiff, snippet: &[String]) -> Option<(usize, usize, us
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AnchorPlacement {
+    Header,
+    Nearby {
+        hunk: usize,
+        line: usize,
+    },
+    Matched {
+        hunk: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+fn anchor_placement(file: &FileDiff, anchor: &Anchor) -> AnchorPlacement {
+    let Anchor::Lines { snippet, line } = anchor else {
+        return AnchorPlacement::Header;
+    };
+    if let Some((hunk, start, end)) = find_snippet(file, snippet) {
+        return AnchorPlacement::Matched { hunk, start, end };
+    }
+    line.and_then(|hint| nearest_line_in_containing_hunk(file, hint))
+        .map_or(AnchorPlacement::Header, |(hunk, line)| {
+            AnchorPlacement::Nearby { hunk, line }
+        })
+}
+
+// ヒント行を行番号範囲に含む hunk だけを、元の hunk が残っている候補とする。
+// 遠くの別 hunk へ誤配置せず、候補内では行番号が最も近い diff 行を選ぶ。
+fn nearest_line_in_containing_hunk(file: &FileDiff, hint: u32) -> Option<(usize, usize)> {
+    file.hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(hunk_index, hunk)| {
+            let numbered: Vec<(usize, u32)> = hunk
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(line_index, line)| {
+                    line.new_lineno
+                        .or(line.old_lineno)
+                        .map(|number| (line_index, number))
+                })
+                .collect();
+            let min = numbered.iter().map(|(_, number)| *number).min()?;
+            let max = numbered.iter().map(|(_, number)| *number).max()?;
+            (min <= hint && hint <= max).then(|| {
+                numbered
+                    .into_iter()
+                    .min_by_key(|(_, number)| number.abs_diff(hint))
+                    .map(|(line_index, number)| (number.abs_diff(hint), hunk_index, line_index))
+            })?
+        })
+        .min_by_key(|(distance, hunk_index, line_index)| (*distance, *hunk_index, *line_index))
+        .map(|(_, hunk_index, line_index)| (hunk_index, line_index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,6 +1164,15 @@ mod tests {
             origin,
             old_lineno: None,
             new_lineno: None,
+            content: content.into(),
+        }
+    }
+
+    fn numbered_line(origin: char, content: &str, number: u32) -> DiffLine {
+        DiffLine {
+            origin,
+            old_lineno: (origin != '+').then_some(number),
+            new_lineno: (origin != '-').then_some(number),
             content: content.into(),
         }
     }
@@ -1289,6 +1367,7 @@ mod tests {
                 "a".into(),
                 Anchor::Lines {
                     snippet: vec!["+x1".into()],
+                    line: None,
                 },
                 "note".into(),
             )
@@ -1315,6 +1394,7 @@ mod tests {
                 "a".into(),
                 Anchor::Lines {
                     snippet: vec!["+gone".into()],
+                    line: None,
                 },
                 "stale".into(),
             )
@@ -1336,11 +1416,136 @@ mod tests {
         app.move_cursor(1);
         app.toggle_select();
         app.move_cursor(1);
-        let (path, snippet) = app
+        let (path, snippet, line) = app
             .snippet_for_range(app.selection_range().unwrap().0, app.cursor)
             .unwrap();
         assert_eq!(path, "a");
         assert_eq!(snippet, vec![" x0".to_string(), "+x1".to_string()]);
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    fn comment_anchor_keeps_last_selected_line_as_placement_hint() {
+        let (_dir, mut app) = app_with(vec![file(
+            "a",
+            vec![hunk(vec![
+                numbered_line(' ', "before", 9),
+                numbered_line('+', "target", 10),
+            ])],
+        )]);
+        app.move_cursor(2);
+        app.open_comment_input();
+
+        assert!(matches!(
+            app.input.as_ref().map(|input| &input.target_anchor),
+            Some(Anchor::Lines { line: Some(10), .. })
+        ));
+    }
+
+    #[test]
+    fn outdated_comment_is_placed_near_its_original_line() {
+        let (_dir, mut app) = app_with(vec![file(
+            "a",
+            vec![hunk(vec![
+                numbered_line(' ', "before", 9),
+                numbered_line('+', "rewritten", 10),
+                numbered_line(' ', "after", 11),
+            ])],
+        )]);
+        app.store
+            .add(
+                "a".into(),
+                Anchor::Lines {
+                    snippet: vec!["+gone".into()],
+                    line: Some(10),
+                },
+                "stale".into(),
+            )
+            .unwrap();
+        app.refresh_rows();
+
+        let pos = app
+            .rows
+            .iter()
+            .position(|row| row.is_comment_header())
+            .unwrap();
+        assert!(matches!(app.rows[pos - 1], Row::Line(0, 0, 1)));
+        assert!(matches!(
+            app.rows[pos],
+            Row::CommentHeader { matched: false, .. }
+        ));
+    }
+
+    #[test]
+    fn outdated_comment_falls_back_when_original_hunk_disappears() {
+        let (_dir, mut app) = app_with(vec![file(
+            "a",
+            vec![hunk(vec![numbered_line('+', "distant", 100)])],
+        )]);
+        app.store
+            .add(
+                "a".into(),
+                Anchor::Lines {
+                    snippet: vec!["+gone".into()],
+                    line: Some(10),
+                },
+                "stale".into(),
+            )
+            .unwrap();
+        app.refresh_rows();
+
+        let pos = app
+            .rows
+            .iter()
+            .position(|row| row.is_comment_header())
+            .unwrap();
+        assert!(matches!(app.rows[pos - 1], Row::File(0)));
+    }
+
+    #[test]
+    fn review_entries_use_the_same_nearby_placement_order() {
+        let (_dir, mut app) = app_with(vec![file(
+            "a",
+            vec![hunk(vec![
+                numbered_line('+', "first rewritten", 10),
+                numbered_line('+', "exact", 20),
+            ])],
+        )]);
+        app.store
+            .add("a".into(), Anchor::File, "file".into())
+            .unwrap();
+        app.store
+            .add(
+                "a".into(),
+                Anchor::Lines {
+                    snippet: vec!["+gone".into()],
+                    line: Some(10),
+                },
+                "nearby".into(),
+            )
+            .unwrap();
+        app.store
+            .add(
+                "a".into(),
+                Anchor::Lines {
+                    snippet: vec!["+exact".into()],
+                    line: Some(20),
+                },
+                "matched".into(),
+            )
+            .unwrap();
+        let round = app.store.begin_round().unwrap();
+
+        let entries = app.build_review_entries(round);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["file", "nearby", "matched"]
+        );
+        assert_eq!(entries[1].lines, None);
+        assert_eq!(entries[2].lines, Some((20, 20)));
     }
 
     #[test]
@@ -1424,6 +1629,7 @@ mod tests {
                 "a".into(),
                 Anchor::Lines {
                     snippet: vec!["+x1".into()],
+                    line: None,
                 },
                 "fix this".into(),
             )
@@ -1470,6 +1676,7 @@ mod tests {
                 "a".into(),
                 Anchor::Lines {
                     snippet: vec!["+x1".into()],
+                    line: None,
                 },
                 "note".into(),
             )
@@ -1756,7 +1963,7 @@ mod tests {
         click(&mut app, 2);
         let input = app.input.as_ref().unwrap();
         match &input.target_anchor {
-            Anchor::Lines { snippet } => assert_eq!(snippet.len(), 2),
+            Anchor::Lines { snippet, .. } => assert_eq!(snippet.len(), 2),
             other => panic!("unexpected anchor: {other:?}"),
         }
     }
