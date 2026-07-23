@@ -3,9 +3,10 @@ use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, Confirm, Row};
-use crate::git::{FileDiff, FileStatus, StageState};
+use crate::git::{FileDiff, FileStatus};
 use crate::highlight;
 use crate::state::{Comment, CommentStatus};
 
@@ -30,7 +31,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status_line(frame, app, status_area);
 
     if app.show_help {
-        draw_help(frame);
+        draw_help(frame, app);
     }
 }
 
@@ -72,7 +73,7 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     if sticky {
         let file = app.rows[app.scroll].file_index();
-        lines.push(file_header(&app.files[file], area.width));
+        lines.push(file_header(app, file, area.width));
     }
     let rows_snapshot: Vec<(usize, Row)> = app
         .rows
@@ -148,7 +149,7 @@ fn pad_line(mut line: Line<'static>, width: u16) -> Line<'static> {
 
 fn render_row(app: &App, row: &Row, plain: bool, width: u16) -> Line<'static> {
     match *row {
-        Row::File(f) => file_header(&app.files[f], width),
+        Row::File(f) => file_header(app, f, width),
         Row::Hunk(f, h) => Line::from(app.files[f].hunks[h].header.clone().cyan().dim()),
         Row::CommentHeader {
             comment, matched, ..
@@ -191,6 +192,7 @@ fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -
     };
 
     let mut spans = vec![with_bg(gutter.dim()), with_bg(origin)];
+    let mut content_spans = Vec::new();
     let fill_bg = base_bg;
     match highlight {
         Some(file_highlight) => {
@@ -203,14 +205,15 @@ fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -
                     &plain_spans
                 }
             };
-            spans.extend(highlight::decorate(styled, emph, base_bg, emph_bg));
+            content_spans.extend(highlight::decorate(styled, emph, base_bg, emph_bg));
         }
-        None => spans.push(match line.origin {
+        None => content_spans.push(match line.origin {
             '+' => line.content.clone().green(),
             '-' => line.content.clone().red(),
             _ => Span::from(line.content.clone()),
         }),
     }
+    spans.extend(scroll_spans(content_spans, app.horizontal_scroll as usize));
 
     let mut rendered = Line::from(spans);
     // 追加/削除の背景色は行末まで全幅で塗る
@@ -226,7 +229,49 @@ fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -
     rendered
 }
 
-fn file_header(file: &FileDiff, width: u16) -> Line<'static> {
+fn scroll_spans(spans: Vec<Span<'static>>, mut offset: usize) -> Vec<Span<'static>> {
+    let mut scrolled = Vec::new();
+    for span in spans {
+        if offset == 0 {
+            scrolled.push(span);
+            continue;
+        }
+
+        let text = span.content.as_ref();
+        let mut start = text.len();
+        let mut partial_padding = 0;
+        for (byte, ch) in text.char_indices() {
+            if offset == 0 {
+                start = byte;
+                break;
+            }
+            let width = ch.width().unwrap_or(0);
+            if width <= offset {
+                offset -= width;
+                start = byte + ch.len_utf8();
+                continue;
+            }
+            partial_padding = width - offset;
+            offset = 0;
+            start = byte + ch.len_utf8();
+            break;
+        }
+        if offset > 0 {
+            continue;
+        }
+        if partial_padding > 0 {
+            scrolled.push(Span::styled(" ".repeat(partial_padding), span.style));
+        }
+        if start < text.len() {
+            scrolled.push(Span::styled(text[start..].to_string(), span.style));
+        }
+    }
+    scrolled
+}
+
+fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
+    let file: &FileDiff = &app.files[file_index];
+    let collapsed = app.is_file_collapsed(file_index);
     let (label, styled_path) = match file.status {
         FileStatus::Added => ("A", file.path.clone().green()),
         FileStatus::Untracked => ("A", format!("{} (untracked)", file.path).green()),
@@ -242,14 +287,27 @@ fn file_header(file: &FileDiff, width: u16) -> Line<'static> {
         ),
         FileStatus::Modified => ("M", file.path.clone().yellow()),
     };
-    let mut spans = vec![Span::from(format!(" {label} ")).bold(), styled_path.bold()];
+    let disclosure = if collapsed { "▸" } else { "▾" };
+    let mut spans = vec![
+        Span::from(format!(" {disclosure} {label} ")).bold(),
+        styled_path.bold(),
+    ];
     if file.is_binary {
         spans.push(" (binary)".dim());
     }
-    match file.stage {
-        StageState::Staged => spans.push("  ✓ staged".green().bold()),
-        StageState::Partial => spans.push("  ± partially staged".yellow()),
-        StageState::Unstaged => {}
+    if collapsed {
+        let unresolved = app
+            .store
+            .comments
+            .iter()
+            .filter(|comment| {
+                comment.path == file.path && comment.status != CommentStatus::Resolved
+            })
+            .count();
+        spans.push("  collapsed".dim());
+        if unresolved > 0 {
+            spans.push(format!(" · {unresolved} unresolved").yellow());
+        }
     }
     // 全幅のバーとして描く (ファイルの区切りを視覚的に立てる)
     pad_line(Line::from(spans), width).style(Style::default().bg(FILE_HEADER_BG))
@@ -282,10 +340,12 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
             Confirm::ApproveWithComments => " unresolved comments remain — approve anyway? (y/n) ",
         };
         Line::from(prompt.yellow())
+    } else if app.agent_done {
+        Line::from(" agent done — press r to reload ".yellow())
+    } else if app.fs_changed {
+        Line::from(" changes detected — press r to reload ".yellow())
     } else if let Some(message) = &app.status_message {
         Line::from(format!(" {message} ").yellow())
-    } else if app.fs_changed && app.input.is_none() {
-        Line::from(" changes detected — press r to reload ".yellow())
     } else if app.input.is_some() {
         Line::from(" Enter save · Shift+Enter newline · Esc cancel ").dim()
     } else if app.select_anchor.is_some() {
@@ -293,7 +353,10 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.on_comment_header() {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
     } else {
-        Line::from(" q quit · ? help · a stage · v select · c comment · S submit · r reload ").dim()
+        Line::from(
+            " z fold · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
+        )
+        .dim()
     };
 
     let mut right: Vec<Span> = Vec::new();
@@ -303,50 +366,78 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     if app.store.approved_diff_hash().is_some() {
         right.push("approved ".green().bold());
     }
-    right.push(if app.kitty_protocol {
-        "kitty ok".green()
-    } else {
-        "kitty unsupported".red()
-    });
-    if let Some(key) = &app.last_key {
-        right.push(" key: ".dim());
-        right.push(key.clone().bold());
-    }
     right.push(" ".into());
 
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
 }
 
-fn draw_help(frame: &mut Frame) {
-    let lines = vec![
-        Line::from("j / k / ↓ / ↑  next / prev line"),
-        Line::from("J / K          next / prev hunk"),
-        Line::from("Ctrl+j / k     next / prev file"),
-        Line::from("gg / G         top / bottom"),
-        Line::from("Ctrl+d / u     half page down / up"),
-        Line::from("Space          page down"),
-        Line::from("a              stage / unstage file"),
-        Line::from("v              start line selection"),
-        Line::from("c              comment (on a comment: edit)"),
-        Line::from("Enter          edit comment (on a comment)"),
-        Line::from("C              file-level comment"),
-        Line::from("x              resolve / unresolve comment"),
-        Line::from("d              delete comment"),
-        Line::from("Alt+j / k      next / prev comment"),
-        Line::from("S              submit review"),
-        Line::from("A              approve current changes"),
-        Line::from("e              open in $EDITOR"),
-        Line::from("r              reload"),
-        Line::from("q              quit"),
-        Line::from("? / Esc        toggle / close help"),
-    ];
-    let width = 44;
-    let height = lines.len() as u16 + 2;
-    let area = centered(frame.area(), width, height);
+fn help_entry(key: &'static str, action: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::from(format!("{key:<18}")).bold(),
+        Span::from(action),
+    ])
+}
+
+fn help_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from("Navigation").cyan().bold(),
+        help_entry("j / Down", "next line"),
+        help_entry("k / Up", "previous line"),
+        help_entry("J / Shift+Down", "next hunk"),
+        help_entry("K / Shift+Up", "previous hunk"),
+        help_entry("Ctrl+j", "next file"),
+        help_entry("Ctrl+k", "previous file"),
+        help_entry("Alt+j", "next comment"),
+        help_entry("Alt+k", "previous comment"),
+        help_entry("gg", "top"),
+        help_entry("G", "bottom"),
+        help_entry("Ctrl+d", "half page down"),
+        help_entry("Ctrl+u", "half page up"),
+        help_entry("Space", "page down"),
+        help_entry("h / Left", "scroll left"),
+        help_entry("l / Right", "scroll right"),
+        Line::default(),
+        Line::from("Review").cyan().bold(),
+        help_entry("z", "fold or unfold current file"),
+        help_entry("Z", "expand all files"),
+        help_entry("v", "start line selection"),
+        help_entry("c / Enter", "comment or edit comment"),
+        help_entry("C", "file-level comment"),
+        help_entry("x", "resolve or reopen comment"),
+        help_entry("d", "delete comment"),
+        help_entry("S", "submit review"),
+        help_entry("A", "approve current changes"),
+        Line::default(),
+        Line::from("Files").cyan().bold(),
+        help_entry("e", "open in $EDITOR"),
+        help_entry("r", "reload diff"),
+        Line::default(),
+        Line::from("Application").cyan().bold(),
+        help_entry("q", "quit"),
+        help_entry("?", "toggle help"),
+        help_entry("Esc", "close help"),
+    ]
+}
+
+fn draw_help(frame: &mut Frame, app: &mut App) {
+    let lines = help_lines();
+    let outer = frame.area();
+    let width = 54.min(outer.width.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(outer.height.saturating_sub(2));
+    let area = centered(outer, width, height);
+    let content_height = height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(content_height);
+    app.help_scroll = app.help_scroll.min(max_scroll);
+
+    let block = Block::bordered()
+        .title(" help ")
+        .title_bottom(" j scroll down · k scroll up · Esc close ");
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" help ")),
+        Paragraph::new(lines)
+            .scroll((app.help_scroll as u16, 0))
+            .block(block),
         area,
     );
 }
@@ -359,4 +450,60 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         .flex(Flex::Center)
         .areas(area);
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(spans: &[Span<'_>]) -> String {
+        spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        text(&line.spans)
+    }
+
+    #[test]
+    fn horizontal_scroll_preserves_remaining_text_across_spans() {
+        let spans = vec!["ab".red(), "cdef".green()];
+        assert_eq!(text(&scroll_spans(spans, 2)), "cdef");
+    }
+
+    #[test]
+    fn horizontal_scroll_handles_wide_characters_by_terminal_width() {
+        let spans = vec![Span::from("aあb")];
+        assert_eq!(text(&scroll_spans(spans.clone(), 1)), "あb");
+        assert_eq!(text(&scroll_spans(spans.clone(), 2)), " b");
+        assert_eq!(text(&scroll_spans(spans, 3)), "b");
+    }
+
+    #[test]
+    fn help_groups_only_commands_with_the_same_action() {
+        let lines = help_lines();
+        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+
+        for category in ["Navigation", "Review", "Files", "Application"] {
+            assert!(rendered.iter().any(|line| line == category));
+        }
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.starts_with("j / Down") && line.ends_with("next line"))
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.starts_with("k / Up") && line.ends_with("previous line"))
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.starts_with("c / Enter")
+                    && line.ends_with("comment or edit comment"))
+        );
+        assert!(!rendered.iter().any(|line| line.contains("Ctrl+j /")));
+        assert!(rendered.iter().any(|line| line.starts_with("Ctrl+j ")));
+        assert!(rendered.iter().any(|line| line.starts_with("Ctrl+k ")));
+    }
 }

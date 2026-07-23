@@ -6,6 +6,7 @@ use git2::Repository;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
 use crate::git::{self, FileDiff};
@@ -80,18 +81,20 @@ pub struct App {
     pub store: Store,
     pub should_quit: bool,
     pub show_help: bool,
+    pub help_scroll: usize,
     pub kitty_protocol: bool,
-    pub last_key: Option<String>,
     pub files: Vec<FileDiff>,
     pub rows: Vec<Row>,
     pub cursor: usize,
     pub scroll: usize,
+    pub horizontal_scroll: u16,
     pub viewport_height: usize,
     pub status_message: Option<String>,
     pub select_anchor: Option<usize>,
     pub input: Option<InputState>,
     pub confirm: Option<Confirm>,
     pub fs_changed: bool,
+    pub agent_done: bool,
     pub pending_editor: Option<(String, PathBuf, u32)>,
     // 直近の描画で sticky ヘッダが出ていたか (クリック位置 → 行の変換に必要)
     pub last_sticky: bool,
@@ -99,6 +102,8 @@ pub struct App {
     drag_origin: Option<usize>,
     pub highlights: HashMap<usize, FileHighlight>,
     highlighter: Highlighter,
+    // path -> 折り畳んだ時点の差分 hash。内容が変わったファイルは reload で展開する。
+    collapsed_files: HashMap<String, String>,
     pending_g: bool,
 }
 
@@ -118,24 +123,27 @@ impl App {
             store,
             should_quit: false,
             show_help: false,
+            help_scroll: 0,
             kitty_protocol,
-            last_key: None,
             files: Vec::new(),
             rows: Vec::new(),
             cursor: 0,
             scroll: 0,
+            horizontal_scroll: 0,
             viewport_height: 0,
             status_message: None,
             select_anchor: None,
             input: None,
             confirm: None,
             fs_changed: false,
+            agent_done: false,
             pending_editor: None,
             last_sticky: false,
             last_click: None,
             drag_origin: None,
             highlights: HashMap::new(),
             highlighter: Highlighter::new(),
+            collapsed_files: HashMap::new(),
             pending_g: false,
         };
         app.sync_session();
@@ -191,7 +199,7 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
-        self.last_key = Some(format_key(key));
+        self.status_message = None;
 
         if self.input.is_some() {
             self.handle_input_key(key);
@@ -199,6 +207,10 @@ impl App {
         }
         if self.confirm.is_some() {
             self.handle_confirm_key(key);
+            return;
+        }
+        if self.show_help {
+            self.handle_help_key(key);
             return;
         }
         if self.pending_g {
@@ -214,11 +226,12 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('q') if key.modifiers.is_empty() => self.should_quit = true,
-            KeyCode::Char('?') => self.show_help = !self.show_help,
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Esc => {
-                if self.show_help {
-                    self.show_help = false;
-                } else if self.select_anchor.is_some() {
+                if self.select_anchor.is_some() {
                     self.select_anchor = None;
                 }
             }
@@ -233,14 +246,19 @@ impl App {
             KeyCode::Char('u') if ctrl => self.page_move(-self.half_page()),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Char('h') | KeyCode::Left if key.modifiers.is_empty() => {
+                self.scroll_horizontal(-1)
+            }
+            KeyCode::Char('l') | KeyCode::Right if key.modifiers.is_empty() => {
+                self.scroll_horizontal(1)
+            }
             KeyCode::Char('J') => self.jump(1, Row::is_hunk_start),
             KeyCode::Char('K') => self.jump(-1, Row::is_hunk_start),
             KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
-            KeyCode::Char('a') => self.toggle_stage(),
+            KeyCode::Char('z') => self.toggle_file_collapsed(),
+            KeyCode::Char('Z') => self.expand_all_files(),
             KeyCode::Char('v') => self.toggle_select(),
-            KeyCode::Char('c') => self.open_comment_input(),
-            // コメント行の上では Enter でも編集に入れる
-            KeyCode::Enter if self.on_comment_header() => self.open_comment_input(),
+            KeyCode::Char('c') | KeyCode::Enter => self.open_comment_input(),
             KeyCode::Char('C') => self.open_file_comment_input(),
             KeyCode::Char('x') => self.toggle_resolved_at_cursor(),
             KeyCode::Char('d') => self.delete_at_cursor(),
@@ -253,6 +271,22 @@ impl App {
                 self.snap_to_selectable();
             }
             KeyCode::Char('r') => self.reload(),
+            _ => {}
+        }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('?') | KeyCode::Esc => {
+                self.show_help = false;
+                self.help_scroll = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
             _ => {}
         }
     }
@@ -296,6 +330,21 @@ impl App {
     // 入力・確認中は入力欄の位置がカーソル行に紐付いているため無視する
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.input.is_some() || self.confirm.is_some() {
+            return;
+        }
+        if !matches!(mouse.kind, MouseEventKind::Moved) {
+            self.status_message = None;
+        }
+        if self.show_help {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    self.help_scroll = self.help_scroll.saturating_add(3);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(3);
+                }
+                _ => {}
+            }
             return;
         }
         match mouse.kind {
@@ -357,6 +406,21 @@ impl App {
         let max_scroll = self.rows.len().saturating_sub(self.viewport_height.max(1)) as isize;
         self.scroll = (self.scroll as isize + delta).clamp(0, max_scroll.max(0)) as usize;
         self.move_cursor(delta);
+    }
+
+    fn scroll_horizontal(&mut self, delta: isize) {
+        let max = self
+            .files
+            .iter()
+            .flat_map(|file| &file.hunks)
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| line.content.width())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1)
+            .min(u16::MAX as usize) as u16;
+        self.horizontal_scroll =
+            (self.horizontal_scroll as isize + delta).clamp(0, max as isize) as u16;
     }
 
     // 画面上の行位置をバッファ上の行 index に変換する
@@ -570,19 +634,45 @@ impl App {
         }
     }
 
-    pub fn toggle_stage(&mut self) {
+    fn toggle_file_collapsed(&mut self) {
         let Some(row) = self.rows.get(self.cursor) else {
             return;
         };
         let file = row.file_index();
-        self.do_toggle_stage(file);
+        let path = self.files[file].path.clone();
+        if self.collapsed_files.remove(&path).is_none() {
+            let hash = match git::diff_hash(&self.repo, std::slice::from_ref(&self.files[file])) {
+                Ok(hash) => hash,
+                Err(err) => {
+                    self.status_message = Some(format!("collapse failed: {err}"));
+                    return;
+                }
+            };
+            self.collapsed_files.insert(path, hash);
+        }
+        self.select_anchor = None;
+        self.refresh_rows();
+        if let Some(header) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::File(f) if *f == file))
+        {
+            self.cursor = header;
+        }
     }
 
-    fn do_toggle_stage(&mut self, file: usize) {
-        match git::toggle_stage(&self.repo, &self.files[file]) {
-            Ok(()) => self.reload(),
-            Err(err) => self.status_message = Some(format!("stage failed: {err}")),
+    fn expand_all_files(&mut self) {
+        if self.collapsed_files.is_empty() {
+            return;
         }
+        self.collapsed_files.clear();
+        self.refresh_rows();
+    }
+
+    pub fn is_file_collapsed(&self, file: usize) -> bool {
+        self.files
+            .get(file)
+            .is_some_and(|file| self.collapsed_files.contains_key(&file.path))
     }
 
     fn any_unresolved_comments(&self) -> bool {
@@ -635,6 +725,7 @@ impl App {
             Ok(files) => {
                 self.status_message = None;
                 self.fs_changed = false;
+                self.agent_done = false;
                 self.sync_session();
                 self.set_files(files);
                 let _ = self.runtime.clear_done();
@@ -662,7 +753,18 @@ impl App {
             Ok(false) => {}
             Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
         }
+        let current_hashes: HashMap<String, String> = files
+            .iter()
+            .filter_map(|file| {
+                git::diff_hash(&self.repo, std::slice::from_ref(file))
+                    .ok()
+                    .map(|hash| (file.path.clone(), hash))
+            })
+            .collect();
+        self.collapsed_files
+            .retain(|path, hash| current_hashes.get(path) == Some(hash));
         self.files = files;
+        self.scroll_horizontal(0);
         self.highlights.clear();
         self.mark_outdated_comments();
         self.refresh_rows();
@@ -753,7 +855,7 @@ impl App {
     pub fn poll_agent_done(&mut self) {
         if self.runtime.is_done() {
             self.fs_changed = true;
-            self.status_message = Some("agent done — press r to reload".into());
+            self.agent_done = true;
         }
     }
 
@@ -819,7 +921,12 @@ impl App {
     fn refresh_rows(&mut self) {
         // 編集中のコメントは行を隠し、入力欄だけを見せる
         let hidden = self.input.as_ref().and_then(|input| input.editing);
-        self.rows = build_rows(&self.files, &self.store.comments, hidden);
+        self.rows = build_rows(
+            &self.files,
+            &self.store.comments,
+            hidden,
+            &self.collapsed_files,
+        );
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.snap_to_selectable();
     }
@@ -882,10 +989,18 @@ impl App {
     }
 }
 
-fn build_rows(files: &[FileDiff], comments: &[Comment], hidden: Option<u64>) -> Vec<Row> {
+fn build_rows(
+    files: &[FileDiff],
+    comments: &[Comment],
+    hidden: Option<u64>,
+    collapsed_files: &HashMap<String, String>,
+) -> Vec<Row> {
     let mut rows = Vec::new();
     for (f, file) in files.iter().enumerate() {
         rows.push(Row::File(f));
+        if collapsed_files.contains_key(&file.path) {
+            continue;
+        }
 
         // このファイルのコメントを、行にアタッチできるものとできないものに分類する
         let mut after_header: Vec<(usize, bool)> = Vec::new();
@@ -969,29 +1084,10 @@ fn find_snippet(file: &FileDiff, snippet: &[String]) -> Option<(usize, usize, us
     None
 }
 
-fn format_key(key: KeyEvent) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        parts.push("Ctrl".into());
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        parts.push("Alt".into());
-    }
-    if key.modifiers.contains(KeyModifiers::SHIFT) {
-        parts.push("Shift".into());
-    }
-    parts.push(match key.code {
-        KeyCode::Char(' ') => "Space".into(),
-        KeyCode::Char(c) => c.to_string(),
-        other => format!("{other:?}"),
-    });
-    parts.join("+")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{DiffLine, FileStatus, Hunk, StageState};
+    use crate::git::{DiffLine, FileStatus, Hunk};
     use git2::Signature;
 
     fn line(origin: char, content: &str) -> DiffLine {
@@ -1015,7 +1111,6 @@ mod tests {
             path: path.into(),
             old_path: None,
             status: FileStatus::Modified,
-            stage: StageState::Unstaged,
             is_binary: false,
             hunks,
         }
@@ -1090,6 +1185,81 @@ mod tests {
         assert!(matches!(app.rows[app.cursor], Row::File(1)));
         app.move_cursor(-1);
         assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+    }
+
+    #[test]
+    fn file_can_be_collapsed_and_expanded() {
+        let (_dir, mut app) = app();
+        let expanded_rows = app.rows.len();
+
+        app.toggle_file_collapsed();
+        assert!(app.is_file_collapsed(0));
+        assert!(matches!(app.rows[app.cursor], Row::File(0)));
+        assert!(app.rows.len() < expanded_rows);
+
+        app.toggle_file_collapsed();
+        assert!(!app.is_file_collapsed(0));
+        assert_eq!(app.rows.len(), expanded_rows);
+    }
+
+    #[test]
+    fn reload_keeps_unchanged_file_collapsed_and_expands_changed_file() {
+        let (dir, _state, mut app) = committed_app();
+        app.toggle_file_collapsed();
+        app.reload();
+        assert!(app.is_file_collapsed(0));
+
+        std::fs::write(dir.path().join("a"), "three\n").unwrap();
+        app.reload();
+        assert!(!app.is_file_collapsed(0));
+    }
+
+    #[test]
+    fn horizontal_navigation_scrolls_one_column() {
+        let (_dir, mut app) = app_with(vec![file("a", vec![hunk(vec![line('+', "long")])])]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.horizontal_scroll, 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.horizontal_scroll, 0);
+    }
+
+    #[test]
+    fn help_captures_navigation_until_closed() {
+        let (_dir, mut app) = app();
+        let cursor = app.cursor;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.show_help);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.help_scroll, 1);
+        assert_eq!(app.cursor, cursor);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_help);
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[test]
+    fn transient_message_clears_on_next_key_or_mouse_operation() {
+        let (_dir, mut app) = app();
+        app.status_message = Some("notice".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(app.status_message.is_none());
+
+        app.status_message = Some("notice".into());
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.status_message.is_none());
     }
 
     #[test]
@@ -1186,6 +1356,19 @@ mod tests {
         assert!(app.input.is_none());
         assert_eq!(app.store.comments[0].body, "h\ni");
         assert!(app.runtime.state_path().exists());
+    }
+
+    #[test]
+    fn enter_starts_a_new_comment_on_a_diff_line() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let input = app.input.as_ref().unwrap();
+        assert_eq!(input.target_path, "a");
+        assert!(matches!(&input.target_anchor, Anchor::Lines { .. }));
+        assert!(input.editing.is_none());
     }
 
     #[test]
@@ -1357,34 +1540,16 @@ mod tests {
         std::fs::write(app.runtime.done_path(), "1").unwrap();
         app.poll_agent_done();
         assert!(app.fs_changed);
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("agent done — press r to reload")
-        );
+        assert!(app.agent_done);
+        app.status_message = Some("notice".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(app.status_message.is_none());
+        assert!(app.agent_done);
 
         app.reload();
         assert!(!app.runtime.is_done());
-    }
-
-    #[test]
-    fn stage_with_unresolved_comments_needs_no_confirmation() {
-        let (dir, mut app) = app();
-        std::fs::write(dir.path().join("a"), "content\n").unwrap();
-        app.store
-            .add("a".into(), Anchor::File, "note".into())
-            .unwrap();
-        app.refresh_rows();
-
-        app.cursor = 0; // File(0) = "a"
-        app.toggle_stage();
-        assert!(app.confirm.is_none());
-        assert!(
-            app.repo
-                .index()
-                .unwrap()
-                .get_path(std::path::Path::new("a"), 0)
-                .is_some()
-        );
+        assert!(!app.fs_changed);
+        assert!(!app.agent_done);
     }
 
     #[test]
@@ -1392,7 +1557,6 @@ mod tests {
         let (dir, mut app) = app();
         std::fs::write(dir.path().join("a"), "content\n").unwrap();
         app.cursor = 0;
-        app.toggle_stage();
         let head = git::head_id(&app.repo);
         let index_len = app.repo.index().unwrap().len();
 

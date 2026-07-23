@@ -847,6 +847,7 @@ dependencies = [
  "sha2",
  "syntect",
  "tempfile",
+ "unicode-width",
 ]
 
 [[package]]

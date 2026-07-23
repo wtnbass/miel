@@ -14,6 +14,7 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0007: Releases、Cargo、Nix で配布する](0007-distribute-through-releases-cargo-and-nix.md)
 - [ADR 0008: 明示フラグによる user-level skill install を許可する](0008-support-opt-in-user-level-skill-install.md)
 - [ADR 0009: index 操作を除き、ファイルを折り畳めるようにする](0009-remove-index-controls-and-add-file-folding.md)
+- [ADR 0010: ステータスメッセージの寿命を状態と入力で決める](0010-clear-status-messages-on-next-input.md)
 
 ## 状態
 

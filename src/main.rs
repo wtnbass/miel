@@ -102,7 +102,9 @@ fn run(
         }
         let mut paths = Vec::new();
         while let Ok(Ok(event)) = watch_rx.try_recv() {
-            paths.extend(event.paths);
+            if fs_event_may_change_worktree(&event) {
+                paths.extend(event.paths);
+            }
         }
         if !paths.is_empty() {
             app.handle_fs_change(&paths);
@@ -110,6 +112,12 @@ fn run(
         app.poll_agent_done();
     }
     Ok(())
+}
+
+// notify の Access event は読み取りや open/close を表す。
+// reload 自体が発生させるため、working tree 変更の通知には使わない。
+fn fs_event_may_change_worktree(event: &notify::Event) -> bool {
+    !matches!(event.kind, notify::EventKind::Access(_))
 }
 
 fn run_command(
@@ -130,21 +138,28 @@ fn run_command(
                 runtime.wait_for_event(Some(Duration::from_secs(seconds)))?
             );
         }
-        [command, target] if command == "skill" => {
-            let path = skill::install(repo, skill::SkillTarget::parse(target)?, false)?;
-            println!("{}", path.display());
-        }
-        [command, target, flag] if command == "skill" && flag == "--force" => {
-            let path = skill::install(repo, skill::SkillTarget::parse(target)?, true)?;
+        [command, target, flags @ ..] if command == "skill" => {
+            let mut scope = skill::SkillScope::Project;
+            let mut force = false;
+            for flag in flags {
+                match flag.as_str() {
+                    "--user" => scope = skill::SkillScope::User,
+                    "--force" => force = true,
+                    _ => {
+                        anyhow::bail!("unknown flag {flag:?} for skill; expected --user or --force")
+                    }
+                }
+            }
+            let path = skill::install(repo, skill::SkillTarget::parse(target)?, scope, force)?;
             println!("{}", path.display());
         }
         [flag] if flag == "-h" || flag == "--help" => {
             println!(
-                "miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--force]]"
+                "miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
             );
         }
         _ => anyhow::bail!(
-            "usage: miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--force]]"
+            "usage: miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
         ),
     }
     Ok(())
@@ -183,4 +198,30 @@ fn suspend_for_editor(
         Err(err) => app.status_message = Some(format!("editor failed: {err}")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+    use notify::{Event, EventKind};
+
+    use super::fs_event_may_change_worktree;
+
+    #[test]
+    fn fs_watcher_ignores_non_mutating_access() {
+        let event = Event::new(EventKind::Access(AccessKind::Read));
+        assert!(!fs_event_may_change_worktree(&event));
+    }
+
+    #[test]
+    fn fs_watcher_keeps_events_that_may_change_diff() {
+        for kind in [
+            EventKind::Any,
+            EventKind::Create(CreateKind::Any),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            assert!(fs_event_may_change_worktree(&Event::new(kind)));
+        }
+    }
 }

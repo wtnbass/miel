@@ -133,6 +133,16 @@ UI 文言は英語とし、キーバインドは vim 風の固定とする。
 マウスはスクロール、行選択、範囲選択、コメント開始の補助入力として扱う。
 入力中と確認 dialog の表示中はマウス操作を無視する。
 
+ステータスラインの操作結果は、次のキー入力、クリック、ドラッグ、またはマウススクロールで消す。
+working tree の変更検知と agent の作業完了は、reload が成功するまで表示する。
+filesystem watcher の access event は非破壊の読み取りを表すため、working tree の変更として扱わない。
+コメント入力、範囲選択、Approve の確認は、対応するモードの間だけ案内を表示する。
+表示優先順位は、確認、外部通知、操作結果、モードの案内、通常時のヒントとする。
+右側にはファイル位置と Approve 状態だけを表示する。
+メッセージを時間で自動消去しない。
+
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md) を参照する。
+
 ## project skill
 
 `miel skill claude` は `.claude/skills/miel/SKILL.md` を生成し、`.claude/settings.json` の permission allow-list に必要な miel コマンドを追加する。

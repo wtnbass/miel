@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,17 +34,33 @@ impl SkillTarget {
     }
 }
 
-pub fn install(repo: &Repository, target: SkillTarget, force: bool) -> Result<PathBuf> {
-    let workdir = repo.workdir().context("bare repository")?;
-    install_for_workdir(workdir, target, force)
+// project は repository workdir、user は $HOME を基準にする。
+// 既定は project であり、user は明示的な `--user` でのみ選ばれる (ADR 0008)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkillScope {
+    Project,
+    User,
 }
 
-fn install_for_workdir(workdir: &Path, target: SkillTarget, force: bool) -> Result<PathBuf> {
-    let path = workdir.join(target.relative_path());
+pub fn install(
+    repo: &Repository,
+    target: SkillTarget,
+    scope: SkillScope,
+    force: bool,
+) -> Result<PathBuf> {
+    let root = match scope {
+        SkillScope::Project => repo.workdir().context("bare repository")?.to_path_buf(),
+        SkillScope::User => PathBuf::from(env::var_os("HOME").context("HOME is not set")?),
+    };
+    install_for_root(&root, target, force)
+}
+
+fn install_for_root(root: &Path, target: SkillTarget, force: bool) -> Result<PathBuf> {
+    let path = root.join(target.relative_path());
     match fs::read_to_string(&path) {
         Ok(existing) if existing == SKILL => {
             if target == SkillTarget::Claude {
-                allow_claude_permissions(workdir)?;
+                allow_claude_permissions(root)?;
             }
             return Ok(path);
         }
@@ -65,15 +82,16 @@ fn install_for_workdir(workdir: &Path, target: SkillTarget, force: bool) -> Resu
     fs::rename(temporary, &path)?;
 
     if target == SkillTarget::Claude {
-        allow_claude_permissions(workdir)?;
+        allow_claude_permissions(root)?;
     }
     Ok(path)
 }
 
 // `.claude/settings.json` の permissions.allow に miel wait / miel done を追記する。
 // 既存の設定は保持し、force の有無に関わらず常に行う冪等なマージ操作とする。
-fn allow_claude_permissions(workdir: &Path) -> Result<()> {
-    let path = workdir.join(".claude/settings.json");
+// root は project scope なら repository workdir、user scope なら $HOME。
+fn allow_claude_permissions(root: &Path) -> Result<()> {
+    let path = root.join(".claude/settings.json");
     let mut settings: Value = match fs::read_to_string(&path) {
         Ok(existing) => serde_json::from_str(&existing)
             .with_context(|| format!("{} is not valid JSON", path.display()))?,
@@ -123,8 +141,8 @@ mod tests {
     #[test]
     fn installs_for_claude_and_codex() {
         let dir = tempfile::tempdir().unwrap();
-        let claude = install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
-        let codex = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        let claude = install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
+        let codex = install_for_root(dir.path(), SkillTarget::Codex, false).unwrap();
         assert_eq!(claude, dir.path().join(".claude/skills/miel/SKILL.md"));
         assert_eq!(codex, dir.path().join(".codex/skills/miel/SKILL.md"));
         assert_eq!(fs::read_to_string(claude).unwrap(), SKILL);
@@ -134,18 +152,18 @@ mod tests {
     #[test]
     fn identical_content_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let first = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
-        let second = install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        let first = install_for_root(dir.path(), SkillTarget::Codex, false).unwrap();
+        let second = install_for_root(dir.path(), SkillTarget::Codex, false).unwrap();
         assert_eq!(first, second);
     }
 
     #[test]
     fn protects_changes_unless_forced() {
         let dir = tempfile::tempdir().unwrap();
-        let path = install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        let path = install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
         fs::write(&path, "custom").unwrap();
-        assert!(install_for_workdir(dir.path(), SkillTarget::Claude, false).is_err());
-        install_for_workdir(dir.path(), SkillTarget::Claude, true).unwrap();
+        assert!(install_for_root(dir.path(), SkillTarget::Claude, false).is_err());
+        install_for_root(dir.path(), SkillTarget::Claude, true).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), SKILL);
     }
 
@@ -153,7 +171,7 @@ mod tests {
     fn bare_repository_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init_bare(dir.path()).unwrap();
-        assert!(install(&repo, SkillTarget::Claude, false).is_err());
+        assert!(install(&repo, SkillTarget::Claude, SkillScope::Project, false).is_err());
     }
 
     fn read_settings(dir: &Path) -> Value {
@@ -164,7 +182,7 @@ mod tests {
     #[test]
     fn claude_install_allows_wait_and_done() {
         let dir = tempfile::tempdir().unwrap();
-        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
         let settings = read_settings(dir.path());
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         for pattern in CLAUDE_PERMISSIONS_ALLOW {
@@ -178,7 +196,7 @@ mod tests {
     #[test]
     fn codex_install_does_not_touch_claude_settings() {
         let dir = tempfile::tempdir().unwrap();
-        install_for_workdir(dir.path(), SkillTarget::Codex, false).unwrap();
+        install_for_root(dir.path(), SkillTarget::Codex, false).unwrap();
         assert!(!dir.path().join(".claude/settings.json").exists());
     }
 
@@ -193,7 +211,7 @@ mod tests {
         )
         .unwrap();
 
-        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
 
         let settings = read_settings(dir.path());
         assert_eq!(settings["otherKey"], "value");
@@ -210,8 +228,8 @@ mod tests {
     #[test]
     fn claude_permissions_merge_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
-        install_for_workdir(dir.path(), SkillTarget::Claude, false).unwrap();
+        install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
+        install_for_root(dir.path(), SkillTarget::Claude, false).unwrap();
 
         let settings = read_settings(dir.path());
         let allow = settings["permissions"]["allow"].as_array().unwrap();
@@ -228,6 +246,6 @@ mod tests {
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(&settings_path, "not json").unwrap();
 
-        assert!(install_for_workdir(dir.path(), SkillTarget::Claude, false).is_err());
+        assert!(install_for_root(dir.path(), SkillTarget::Claude, false).is_err());
     }
 }
