@@ -81,6 +81,9 @@ Run `miel` anywhere inside a git repository to open the TUI. Agent-facing comman
 - `approved`: end the loop. Git operations require a later explicit instruction.
 - `cancelled`: end the loop because HEAD changed before approval.
 
+Generated review headings, status markers, history notes, and instructions are in English.
+Comment bodies are preserved in the language entered by the reviewer.
+
 The mailbox is latest-wins. A review submitted before `miel wait` is returned immediately, and multiple unclaimed reviews collapse to the newest cumulative review. An active review is redelivered until `miel done` completes it. Only one agent may wait in a repository at a time.
 
 ## Keymap
@@ -108,7 +111,8 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `q` | quit (comments are saved; restart to resume) |
 | `?` | help |
 
-In comment input: `Enter` saves, `Shift+Enter` inserts a newline (`Alt+Enter` on terminals without the kitty keyboard protocol), `Esc` cancels.
+In comment input: `Enter` saves; `Ctrl+j` inserts a newline; `Ctrl+h` or `Backspace` deletes the previous character; and `Esc` cancels.
+`Ctrl+Enter` also inserts a newline when the terminal path supports the kitty keyboard protocol; otherwise it is indistinguishable from `Enter`.
 
 Mouse: wheel to scroll, click to move the cursor, drag to select lines, double-click to start a comment.
 
@@ -131,7 +135,7 @@ Agent-writable state lives under the system temporary directory: `agent.json` st
 
 ## Terminal requirements
 
-- A terminal supporting the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (Ghostty, kitty, WezTerm, foot, …) is recommended — required for `Ctrl+j/k` and `Shift+Enter`. Everything else works without it.
+- A terminal supporting the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (Ghostty, kitty, WezTerm, foot, …) is recommended — required for `Ctrl+Enter`. Everything else works without it.
 - On macOS, `Alt+j/k` needs the terminal's "option as alt" setting (e.g. `macos-option-as-alt` in Ghostty).
 - True color (24-bit) support for syntax highlighting.
 

@@ -97,6 +97,9 @@ fn run(
             match terminal_event::read()? {
                 Event::Key(key) => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
+                Event::Resize(width, height) => {
+                    app.resize(width, height.saturating_sub(1));
+                }
                 _ => {}
             }
         }

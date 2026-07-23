@@ -58,13 +58,13 @@ fn render(
             }
             (Some(_), Some((start, end))) => format!("### {}:{}-{}", entry.path, start, end),
             (Some(_), None) => format!("### {}", entry.path),
-            (None, _) => format!("### {} (ファイル全体)", entry.path),
+            (None, _) => format!("### {} (whole file)", entry.path),
         };
         if entry.outdated {
-            heading.push_str(" — outdated(対象行が現在の diff に見つからない)");
+            heading.push_str(" — outdated (target lines not found in current diff)");
         }
         if let Some(from) = entry.carried_from {
-            heading.push_str(&format!(" — ラウンド {from} からの持ち越し"));
+            heading.push_str(&format!(" — carried over from round {from}"));
         }
         out.push_str(&format!("\n{heading}\n"));
 
@@ -84,9 +84,9 @@ fn render(
 
     out.push_str("\n---\n");
     if has_previous {
-        out.push_str("\n過去のレビューラウンドも履歴として保存されている。\n");
+        out.push_str("\nPrevious review rounds are preserved in the review history.\n");
     }
-    out.push_str("\nこのレビューへの対応中は stage と commit を行わないこと。\n");
+    out.push_str("\nDo not stage or commit changes while addressing this review.\n");
     out
 }
 
@@ -136,8 +136,8 @@ mod tests {
         assert!(text.contains("\n### src/a.rs:42-43\n"));
         assert!(text.contains("```diff\n+foo\n+bar\n```"));
         assert!(text.contains("> fix this\n> and that\n"));
-        assert!(!text.contains("過去のレビュー"));
-        assert!(text.contains("このレビューへの対応中は stage と commit を行わないこと"));
+        assert!(!text.contains("Previous review rounds"));
+        assert!(text.contains("Do not stage or commit changes while addressing this review."));
     }
 
     #[test]
@@ -146,13 +146,14 @@ mod tests {
             path: "src/a.rs".into(),
             lines: None,
             snippet: None,
-            body: "split this file".into(),
+            body: "このファイルを分割する".into(),
             carried_from: Some(1),
             outdated: false,
         }];
         let text = render(9, "session-1", 2, &entries, true);
-        assert!(text.contains("### src/a.rs (ファイル全体) — ラウンド 1 からの持ち越し"));
-        assert!(text.contains("過去のレビューラウンドも履歴として保存"));
+        assert!(text.contains("### src/a.rs (whole file) — carried over from round 1"));
+        assert!(text.contains("> このファイルを分割する"));
+        assert!(text.contains("Previous review rounds are preserved in the review history."));
     }
 
     #[test]
@@ -168,6 +169,6 @@ mod tests {
         assert!(latest.contains("round 3"));
         assert!(one.contains("round 2"));
         assert!(two.contains("round 1"));
-        assert!(latest.contains("過去のレビュー"));
+        assert!(latest.contains("Previous review rounds"));
     }
 }

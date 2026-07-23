@@ -5,7 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{App, Confirm, Row};
+use crate::app::{
+    App, COMMENT_PREFIX_WIDTH, Confirm, InputState, Row, comment_content_width, wrap_text,
+};
 use crate::git::{FileDiff, FileStatus};
 use crate::highlight;
 use crate::state::{Comment, CommentStatus};
@@ -19,6 +21,7 @@ const FILE_HEADER_BG: Color = Color::Rgb(40, 46, 58);
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main_area, status_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    app.resize(main_area.width, main_area.height);
 
     if app.rows.is_empty() {
         frame.render_widget(
@@ -40,7 +43,14 @@ const SCROLL_OFF: usize = 5;
 
 fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     let height = area.height as usize;
-    app.viewport_height = height;
+    if height == 0 {
+        return;
+    }
+    let input_height = app
+        .input
+        .as_ref()
+        .map(|input| input_visual(input, area.width, app.kitty_protocol).0.len())
+        .unwrap_or(0);
     let off = SCROLL_OFF.min(height.saturating_sub(1) / 2);
     if app.cursor < app.scroll + off {
         app.scroll = app.cursor.saturating_sub(off);
@@ -52,7 +62,25 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     app.scroll = app.scroll.min(app.rows.len().saturating_sub(height));
 
     // 現在ファイルのヘッダが画面外に出ていたら最上行に固定表示する
-    let sticky = !matches!(app.rows[app.scroll], Row::File(_));
+    let mut sticky = height > 1 && !matches!(app.rows[app.scroll], Row::File(_));
+    // 入力欄を仮想的な後続行として扱い、収まる範囲では末尾まで画面内へ入れる。
+    if input_height < height {
+        // scroll の変化で sticky header の有無も変わり得るため、2回で収束させる。
+        for _ in 0..2 {
+            let required_scroll = app
+                .cursor
+                .saturating_add(usize::from(sticky))
+                .saturating_add(input_height)
+                .saturating_add(1)
+                .saturating_sub(height);
+            app.scroll = app.scroll.max(required_scroll.min(app.cursor));
+            sticky = height > 1 && !matches!(app.rows[app.scroll], Row::File(_));
+        }
+    } else if app.input.is_some() {
+        // 全体が収まらないときはアンカーを上端へ寄せ、描画時に入力末尾を切り出す。
+        app.scroll = app.cursor;
+        sticky = height > 1 && !matches!(app.rows[app.scroll], Row::File(_));
+    }
     if sticky && app.cursor >= app.scroll + height - 1 {
         app.scroll += 1;
     }
@@ -104,29 +132,23 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     // コメント入力欄はカーソル行の直下にインライン展開する。
     if let Some(input) = &app.input {
         let at = (app.cursor - app.scroll + usize::from(sticky) + 1).min(lines.len());
-        let body: Vec<&str> = input.buffer.split('\n').collect();
-        let mut input_lines: Vec<Line> = Vec::with_capacity(body.len() + 2);
-        // 編集時は既存のコメントヘッダ行が残っているので、新規のときだけ擬似ヘッダを出す
-        let header = usize::from(input.editing.is_none());
-        if header == 1 {
-            input_lines.push(Line::from(vec![
-                "  ● ".cyan(),
-                "comment (new)".cyan().bold(),
-            ]));
+        let (mut input_lines, mut cursor_offset, cursor_col) =
+            input_visual(input, area.width, app.kitty_protocol);
+        let available = height.saturating_sub(at);
+        if input_lines.len() > available && available > 0 {
+            // 入力が画面より長い場合は末尾側を表示し、実カーソルを必ず残す。
+            let include_footer = usize::from(available >= 2);
+            let end = (cursor_offset + 1 + include_footer).min(input_lines.len());
+            let start = end.saturating_sub(available).min(cursor_offset);
+            let end = (start + available).min(input_lines.len());
+            input_lines = input_lines.drain(start..end).collect();
+            cursor_offset -= start;
         }
-        input_lines.extend(
-            body.iter()
-                .map(|text| Line::from(vec!["  ┃ ".cyan(), Span::from(text.to_string())])),
-        );
-        input_lines.push(Line::from(
-            "    Enter save · Shift+Enter newline · Esc cancel".dim(),
-        ));
 
         // 端末カーソルを入力末尾に置く。IME のプリエディットはカーソル位置に
         // 描かれるため、これがないと変換中の文字列が画面外に出る
-        let cursor_row = at + header + body.len() - 1;
+        let cursor_row = at + cursor_offset;
         if cursor_row < area.height as usize {
-            let cursor_col = 4 + Line::from(body[body.len() - 1]).width();
             frame.set_cursor_position((
                 area.x + (cursor_col as u16).min(area.width.saturating_sub(1)),
                 area.y + cursor_row as u16,
@@ -137,6 +159,45 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn input_visual(
+    input: &InputState,
+    width: u16,
+    enhanced_keyboard: bool,
+) -> (Vec<Line<'static>>, usize, usize) {
+    let body = wrap_text(&input.buffer, comment_content_width(width as usize));
+    let mut lines = Vec::with_capacity(body.len() + 2);
+    let header = usize::from(input.editing.is_none());
+    if header == 1 {
+        lines.push(Line::from(vec![
+            "  ● ".cyan(),
+            "comment (new)".cyan().bold(),
+        ]));
+    }
+    lines.extend(
+        body.iter()
+            .map(|text| Line::from(vec!["  ┃ ".cyan(), Span::from(text.clone())])),
+    );
+    lines.push(
+        Line::from(format!(
+            "    Enter save · {} newline · Ctrl+h delete · Esc cancel",
+            newline_key_hint(enhanced_keyboard)
+        ))
+        .dim(),
+    );
+
+    let cursor_row = header + body.len() - 1;
+    let cursor_col = COMMENT_PREFIX_WIDTH + Line::from(body.last().unwrap().as_str()).width();
+    (lines, cursor_row, cursor_col)
+}
+
+fn newline_key_hint(enhanced_keyboard: bool) -> &'static str {
+    if enhanced_keyboard {
+        "Ctrl+j or Ctrl+Enter"
+    } else {
+        "Ctrl+j"
+    }
 }
 
 fn pad_line(mut line: Line<'static>, width: u16) -> Line<'static> {
@@ -155,12 +216,12 @@ fn render_row(app: &App, row: &Row, plain: bool, width: u16) -> Line<'static> {
             comment, matched, ..
         } => comment_header(&app.store.comments[comment], matched),
         Row::CommentBody { comment, line, .. } => {
-            let body = app.store.comments[comment]
-                .body
-                .lines()
-                .nth(line)
-                .unwrap_or_default()
-                .to_string();
+            let body = app
+                .comment_lines
+                .get(comment)
+                .and_then(|lines| lines.get(line))
+                .cloned()
+                .unwrap_or_default();
             Line::from(vec!["  ┃ ".blue(), Span::from(body)])
         }
         Row::Line(f, h, l) => diff_line(app, f, h, l, plain, width),
@@ -347,7 +408,11 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     } else if let Some(message) = &app.status_message {
         Line::from(format!(" {message} ").yellow())
     } else if app.input.is_some() {
-        Line::from(" Enter save · Shift+Enter newline · Esc cancel ").dim()
+        Line::from(format!(
+            " Enter save · {} newline · Ctrl+h delete · Esc cancel ",
+            newline_key_hint(app.kitty_protocol)
+        ))
+        .dim()
     } else if app.select_anchor.is_some() {
         Line::from(" j/k extend · c comment · Esc cancel ").dim()
     } else if app.on_comment_header() {
@@ -476,6 +541,46 @@ mod tests {
         assert_eq!(text(&scroll_spans(spans.clone(), 1)), "あb");
         assert_eq!(text(&scroll_spans(spans.clone(), 2)), " b");
         assert_eq!(text(&scroll_spans(spans, 3)), "b");
+    }
+
+    #[test]
+    fn input_visual_wraps_and_places_cursor_at_the_visual_end() {
+        let input = InputState {
+            target_path: "a".into(),
+            target_anchor: crate::state::Anchor::File,
+            buffer: "abcdefghij".into(),
+            editing: None,
+        };
+        let (lines, cursor_row, cursor_col) = input_visual(&input, 8, true);
+
+        assert_eq!(lines.len(), 5);
+        assert_eq!(line_text(&lines[1]), "  ┃ abcd");
+        assert_eq!(line_text(&lines[2]), "  ┃ efgh");
+        assert_eq!(line_text(&lines[3]), "  ┃ ij");
+        assert_eq!(cursor_row, 3);
+        assert_eq!(cursor_col, 6);
+    }
+
+    #[test]
+    fn input_visual_counts_wide_characters_by_terminal_cells() {
+        let input = InputState {
+            target_path: "a".into(),
+            target_anchor: crate::state::Anchor::File,
+            buffer: "あいう".into(),
+            editing: Some(1),
+        };
+        let (lines, cursor_row, cursor_col) = input_visual(&input, 8, true);
+
+        assert_eq!(line_text(&lines[0]), "  ┃ あい");
+        assert_eq!(line_text(&lines[1]), "  ┃ う");
+        assert_eq!(cursor_row, 1);
+        assert_eq!(cursor_col, 6);
+    }
+
+    #[test]
+    fn newline_hint_only_offers_enhanced_modifiers_when_available() {
+        assert_eq!(newline_key_hint(true), "Ctrl+j or Ctrl+Enter");
+        assert_eq!(newline_key_hint(false), "Ctrl+j");
     }
 
     #[test]

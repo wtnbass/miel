@@ -6,7 +6,7 @@ use git2::Repository;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
 use crate::git::{self, FileDiff};
@@ -15,7 +15,7 @@ use crate::review::{self, Entry};
 use crate::runtime::Runtime;
 use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     File(usize),
     Hunk(usize, usize),
@@ -85,10 +85,12 @@ pub struct App {
     pub kitty_protocol: bool,
     pub files: Vec<FileDiff>,
     pub rows: Vec<Row>,
+    pub comment_lines: Vec<Vec<String>>,
     pub cursor: usize,
     pub scroll: usize,
     pub horizontal_scroll: u16,
     pub viewport_height: usize,
+    pub viewport_width: usize,
     pub status_message: Option<String>,
     pub select_anchor: Option<usize>,
     pub input: Option<InputState>,
@@ -127,10 +129,12 @@ impl App {
             kitty_protocol,
             files: Vec::new(),
             rows: Vec::new(),
+            comment_lines: Vec::new(),
             cursor: 0,
             scroll: 0,
             horizontal_scroll: 0,
             viewport_height: 0,
+            viewport_width: 0,
             status_message: None,
             select_anchor: None,
             input: None,
@@ -301,8 +305,8 @@ impl App {
                 self.refresh_rows();
                 return;
             }
-            // Shift+Enter の区別は kitty protocol 前提。Alt+Enter はレガシー端末用の別名
-            KeyCode::Enter if !shift && !alt => {
+            // Ctrl+Enter の区別は kitty protocol 前提。
+            KeyCode::Enter if !ctrl && !shift && !alt => {
                 self.save_comment();
                 return;
             }
@@ -312,7 +316,11 @@ impl App {
             return;
         };
         match key.code {
-            KeyCode::Enter => input.buffer.push('\n'),
+            KeyCode::Char('j') if ctrl => input.buffer.push('\n'),
+            KeyCode::Char('h') if ctrl => {
+                input.buffer.pop();
+            }
+            KeyCode::Enter if ctrl && !shift && !alt => input.buffer.push('\n'),
             KeyCode::Backspace => {
                 input.buffer.pop();
             }
@@ -324,6 +332,15 @@ impl App {
 
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.viewport_height = height as usize;
+        let width = width as usize;
+        if self.viewport_width != width {
+            self.viewport_width = width;
+            self.refresh_rows();
+        }
     }
 
     // ホイール = カーソル移動 (スクロールはカーソル追従で追いつく)、左クリック = 行選択。
@@ -929,13 +946,24 @@ impl App {
     fn refresh_rows(&mut self) {
         // 編集中のコメントは行を隠し、入力欄だけを見せる
         let hidden = self.input.as_ref().and_then(|input| input.editing);
+        let current = self.rows.get(self.cursor).copied();
+        let content_width = comment_content_width(self.viewport_width);
+        self.comment_lines = self
+            .store
+            .comments
+            .iter()
+            .map(|comment| wrap_text(&comment.body, content_width))
+            .collect();
         self.rows = build_rows(
             &self.files,
             &self.store.comments,
             hidden,
             &self.collapsed_files,
+            &self.comment_lines,
         );
-        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        self.cursor = current
+            .and_then(|current| self.rows.iter().position(|row| *row == current))
+            .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
         self.snap_to_selectable();
     }
 
@@ -1002,6 +1030,7 @@ fn build_rows(
     comments: &[Comment],
     hidden: Option<u64>,
     collapsed_files: &HashMap<String, String>,
+    comment_lines: &[Vec<String>],
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for (f, file) in files.iter().enumerate() {
@@ -1032,7 +1061,7 @@ fn build_rows(
         }
 
         for (ci, matched) in &after_header {
-            push_comment_rows(&mut rows, f, *ci, *matched, comments, hidden);
+            push_comment_rows(&mut rows, f, *ci, *matched, comments, hidden, comment_lines);
         }
         for (h, hunk) in file.hunks.iter().enumerate() {
             rows.push(Row::Hunk(f, h));
@@ -1040,7 +1069,15 @@ fn build_rows(
                 rows.push(Row::Line(f, h, l));
                 if let Some(cis) = at_line.get(&(h, l)) {
                     for (ci, matched) in cis {
-                        push_comment_rows(&mut rows, f, *ci, *matched, comments, hidden);
+                        push_comment_rows(
+                            &mut rows,
+                            f,
+                            *ci,
+                            *matched,
+                            comments,
+                            hidden,
+                            comment_lines,
+                        );
                     }
                 }
             }
@@ -1058,6 +1095,7 @@ fn push_comment_rows(
     matched: bool,
     comments: &[Comment],
     hidden: Option<u64>,
+    comment_lines: &[Vec<String>],
 ) {
     rows.push(Row::CommentHeader {
         file,
@@ -1068,13 +1106,70 @@ fn push_comment_rows(
     if hidden == Some(comments[ci].id) || comments[ci].status == CommentStatus::Resolved {
         return;
     }
-    for li in 0..comments[ci].body.lines().count() {
+    for li in 0..comment_lines[ci].len() {
         rows.push(Row::CommentBody {
             file,
             comment: ci,
             line: li,
         });
     }
+}
+
+pub const COMMENT_PREFIX_WIDTH: usize = 4;
+
+pub fn comment_content_width(viewport_width: usize) -> usize {
+    if viewport_width == 0 {
+        usize::MAX
+    } else {
+        viewport_width.saturating_sub(COMMENT_PREFIX_WIDTH).max(1)
+    }
+}
+
+// 明示改行を保ちつつ、空白を優先した表示幅単位の soft wrap を行う。
+// 幅より長い単語や日本語の連続文字列は、収まる文字位置で分割する。
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    text.split('\n')
+        .flat_map(|logical_line| wrap_logical_line(logical_line, width))
+        .collect()
+}
+
+fn wrap_logical_line(line: &str, width: usize) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut remaining: Vec<char> = line.chars().collect();
+    let mut wrapped = Vec::new();
+    while !remaining.is_empty() {
+        let mut used: usize = 0;
+        let mut fit = 0;
+        for ch in &remaining {
+            let char_width = ch.width().unwrap_or(0);
+            if fit > 0 && used.saturating_add(char_width) > width {
+                break;
+            }
+            used = used.saturating_add(char_width);
+            fit += 1;
+            if used >= width {
+                break;
+            }
+        }
+        fit = fit.max(1);
+        if fit == remaining.len() {
+            wrapped.push(remaining.into_iter().collect());
+            break;
+        }
+
+        let split = remaining[..fit]
+            .iter()
+            .rposition(|ch| ch.is_whitespace())
+            .map(|index| index + 1)
+            .filter(|split| *split > 1)
+            .unwrap_or(fit);
+        wrapped.push(remaining.drain(..split).collect());
+    }
+    wrapped
 }
 
 // スニペット (origin + 内容) の連続一致を探し、(hunk, 開始行, 終了行) を返す
@@ -1248,6 +1343,62 @@ mod tests {
             ),
             file("b", Vec::new()),
         ])
+    }
+
+    #[test]
+    fn wrap_text_uses_terminal_width_and_preserves_newlines() {
+        assert_eq!(wrap_text("abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(wrap_text("alpha beta", 6), vec!["alpha ", "beta"]);
+        assert_eq!(wrap_text("あいう", 4), vec!["あい", "う"]);
+        assert_eq!(wrap_text("ab\n\ncd\n", 4), vec!["ab", "", "cd", ""]);
+    }
+
+    #[test]
+    fn resize_rebuilds_comment_rows_for_the_new_width() {
+        let (_dir, mut app) = app();
+        app.store
+            .add("a".into(), Anchor::File, "abcdefghij".into())
+            .unwrap();
+        app.refresh_rows();
+
+        app.resize(8, 20);
+        assert_eq!(app.comment_lines[0], vec!["abcd", "efgh", "ij"]);
+        assert_eq!(
+            app.rows
+                .iter()
+                .filter(|row| matches!(row, Row::CommentBody { .. }))
+                .count(),
+            3
+        );
+
+        app.resize(14, 20);
+        assert_eq!(app.comment_lines[0], vec!["abcdefghij"]);
+        assert_eq!(
+            app.rows
+                .iter()
+                .filter(|row| matches!(row, Row::CommentBody { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn resize_keeps_cursor_on_the_same_diff_row() {
+        let (_dir, mut app) = app();
+        app.store
+            .add("a".into(), Anchor::File, "abcdefghij".into())
+            .unwrap();
+        app.refresh_rows();
+        app.cursor = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Line(0, 1, 0)))
+            .unwrap();
+
+        app.resize(8, 20);
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+        app.resize(14, 20);
+        assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
     }
 
     #[test]
@@ -1549,18 +1700,65 @@ mod tests {
     }
 
     #[test]
-    fn enter_saves_and_shift_enter_newlines() {
+    fn enter_saves_comment() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.input.is_none());
+        assert_eq!(app.store.comments[0].body, "h");
+        assert!(app.runtime.state_path().exists());
+    }
+
+    #[test]
+    fn shift_and_alt_enter_do_not_change_input() {
         let (_dir, mut app) = app();
         app.move_cursor(1);
         app.open_comment_input();
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(app.input.is_none());
-        assert_eq!(app.store.comments[0].body, "h\ni");
-        assert!(app.runtime.state_path().exists());
+        assert_eq!(app.input.as_ref().unwrap().buffer, "hi");
+    }
+
+    #[test]
+    fn ctrl_enter_inserts_newline_with_enhanced_keyboard() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        assert_eq!(app.input.as_ref().unwrap().buffer, "h\ni");
+    }
+
+    #[test]
+    fn ctrl_j_inserts_newline_without_enhanced_keyboard() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        assert_eq!(app.input.as_ref().unwrap().buffer, "h\ni");
+    }
+
+    #[test]
+    fn ctrl_h_deletes_the_previous_character() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        app.handle_key(KeyEvent::new(KeyCode::Char('あ'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('い'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+
+        assert_eq!(app.input.as_ref().unwrap().buffer, "あ");
     }
 
     #[test]
@@ -1651,7 +1849,7 @@ mod tests {
         app.submit();
         let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
         assert!(text.contains("# Review (round 2)"));
-        assert!(text.contains("ラウンド 1 からの持ち越し"));
+        assert!(text.contains("carried over from round 1"));
         assert!(text.contains("> second"));
         assert!(app.runtime.dir().join("review.1.md").exists());
     }
@@ -1691,7 +1889,7 @@ mod tests {
         // outdated も次の submit に含まれる
         app.submit();
         let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
-        assert!(text.contains("outdated(対象行が現在の diff に見つからない)"));
+        assert!(text.contains("outdated (target lines not found in current diff)"));
     }
 
     #[test]
