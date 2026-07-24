@@ -133,6 +133,10 @@ diff は unified 形式で表示し、syntax highlight と行内差分を強調�
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 
+表示モードは `Tab` で `All`、`Unstaged`、`Staged` の順に切り替える。
+`All` は HEAD と working tree の全差分、`Unstaged` は index と working tree の差分および untracked file、`Staged` は HEAD と index の差分を表示する。
+表示モードはセッション内の表示状態であり、Approve とコメントの outdated 判定は常に `All` を対象とする。
+
 `h` と `l` は行番号の gutter を固定したまま、diff 本文を一列ずつ左右へスクロールする。
 ファイルはヘッダを残して折り畳める。
 折り畳みは TUI セッション内の表示状態であり、ファイル単位の承認状態ではない。
@@ -154,10 +158,11 @@ working tree の変更検知と agent の作業完了は、reload が成功す�
 filesystem watcher の access event は非破壊の読み取りを表すため、working tree の変更として扱わない。
 コメント入力、範囲選択、Approve の確認は、対応するモードの間だけ案内を表示する。
 表示優先順位は、確認、外部通知、操作結果、モードの案内、通常時のヒントとする。
-右側にはファイル位置と Approve 状態だけを表示する。
+右側にはファイル位置、Approve 状態を表示し、表示モードを `mode: all` の形式で右端に常時表示する。
+表示モードの切り替えでは操作結果メッセージを表示しない。
 メッセージを時間で自動消去しない。
 
-関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md) を参照する。
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md) を参照する。
 
 ## project skill
 

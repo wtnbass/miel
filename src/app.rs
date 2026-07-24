@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
-use crate::git::{self, FileDiff};
+use crate::git::{self, DiffView, FileDiff};
 use crate::highlight::{FileHighlight, Highlighter};
 use crate::review::{self, Entry};
 use crate::runtime::Runtime;
@@ -83,7 +83,10 @@ pub struct App {
     pub show_help: bool,
     pub help_scroll: usize,
     pub kitty_protocol: bool,
+    // Approve と outdated 判定の対象。表示フィルタにかかわらず常に All。
+    all_files: Vec<FileDiff>,
     pub files: Vec<FileDiff>,
+    pub diff_view: DiffView,
     pub rows: Vec<Row>,
     pub comment_lines: Vec<Vec<String>>,
     pub cursor: usize,
@@ -127,7 +130,9 @@ impl App {
             show_help: false,
             help_scroll: 0,
             kitty_protocol,
+            all_files: Vec::new(),
             files: Vec::new(),
+            diff_view: DiffView::All,
             rows: Vec::new(),
             comment_lines: Vec::new(),
             cursor: 0,
@@ -151,7 +156,7 @@ impl App {
             pending_g: false,
         };
         app.sync_session();
-        app.set_files(files);
+        app.set_all_files(files);
         app
     }
 
@@ -261,6 +266,7 @@ impl App {
             KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
             KeyCode::Char('z') => self.toggle_file_collapsed(),
             KeyCode::Char('Z') => self.expand_all_files(),
+            KeyCode::Tab => self.cycle_diff_view(),
             KeyCode::Char('v') => self.toggle_select(),
             KeyCode::Char('c') | KeyCode::Enter => self.open_comment_input(),
             KeyCode::Char('C') => self.open_file_comment_input(),
@@ -694,6 +700,28 @@ impl App {
         self.refresh_rows();
     }
 
+    fn cycle_diff_view(&mut self) {
+        let next = self.diff_view.next();
+        let result = (|| {
+            let all_files = git::collect_diff(&self.repo)?;
+            let display_files = if next == DiffView::All {
+                all_files.clone()
+            } else {
+                git::collect_diff_for(&self.repo, next)?
+            };
+            Ok::<_, anyhow::Error>((all_files, display_files))
+        })();
+        match result {
+            Ok((all_files, display_files)) => {
+                self.diff_view = next;
+                self.collapsed_files.clear();
+                self.select_anchor = None;
+                self.set_all_files_with_display(all_files, display_files);
+            }
+            Err(err) => self.status_message = Some(format!("filter failed: {err}")),
+        }
+    }
+
     pub fn is_file_collapsed(&self, file: usize) -> bool {
         self.files
             .get(file)
@@ -709,7 +737,7 @@ impl App {
 
     // A: 現在の未コミット差分を Approve し、レビューループを完了する。
     fn approve(&mut self) {
-        if self.files.is_empty() {
+        if self.all_files.is_empty() {
             self.status_message = Some("no uncommitted changes to approve".into());
         } else if self.any_unresolved_comments() {
             self.confirm = Some(Confirm::ApproveWithComments);
@@ -731,7 +759,7 @@ impl App {
 
     fn do_approve(&mut self) {
         let result = (|| {
-            let diff_hash = git::diff_hash(&self.repo, &self.files)?;
+            let diff_hash = git::diff_hash(&self.repo, &self.all_files)?;
             let session_id = self.store.approve(diff_hash)?;
             let generation = self.store.next_generation()?;
             let body = render_approved(generation, session_id.as_deref());
@@ -746,13 +774,22 @@ impl App {
     }
 
     pub fn reload(&mut self) {
-        match git::collect_diff(&self.repo) {
-            Ok(files) => {
+        let result = (|| {
+            let all_files = git::collect_diff(&self.repo)?;
+            let display_files = if self.diff_view == DiffView::All {
+                all_files.clone()
+            } else {
+                git::collect_diff_for(&self.repo, self.diff_view)?
+            };
+            Ok::<_, anyhow::Error>((all_files, display_files))
+        })();
+        match result {
+            Ok((all_files, display_files)) => {
                 self.status_message = None;
                 self.fs_changed = false;
                 self.agent_done = false;
                 self.sync_session();
-                self.set_files(files);
+                self.set_all_files_with_display(all_files, display_files);
                 let _ = self.runtime.clear_done();
             }
             Err(err) => self.status_message = Some(format!("reload failed: {err}")),
@@ -772,12 +809,29 @@ impl App {
         Some((anchor.min(self.cursor), anchor.max(self.cursor)))
     }
 
-    fn set_files(&mut self, files: Vec<FileDiff>) {
-        match git::diff_hash(&self.repo, &files).and_then(|hash| self.store.sync_approval(&hash)) {
+    fn set_all_files(&mut self, files: Vec<FileDiff>) {
+        let display_files = files.clone();
+        self.set_all_files_with_display(files, display_files);
+    }
+
+    fn set_all_files_with_display(
+        &mut self,
+        all_files: Vec<FileDiff>,
+        display_files: Vec<FileDiff>,
+    ) {
+        match git::diff_hash(&self.repo, &all_files)
+            .and_then(|hash| self.store.sync_approval(&hash))
+        {
             Ok(true) => self.status_message = Some("changes since approval".into()),
             Ok(false) => {}
             Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
         }
+        self.all_files = all_files;
+        self.mark_outdated_comments();
+        self.set_display_files(display_files);
+    }
+
+    fn set_display_files(&mut self, files: Vec<FileDiff>) {
         let current_hashes: HashMap<String, String> = files
             .iter()
             .filter_map(|file| {
@@ -791,7 +845,6 @@ impl App {
         self.files = files;
         self.scroll_horizontal(0);
         self.highlights.clear();
-        self.mark_outdated_comments();
         self.refresh_rows();
     }
 
@@ -804,7 +857,7 @@ impl App {
             .iter()
             .filter(|c| c.status == CommentStatus::Open)
             .filter(|c| {
-                let file = self.files.iter().find(|f| f.path == c.path);
+                let file = self.all_files.iter().find(|f| f.path == c.path);
                 match (&c.anchor, file) {
                     (_, None) => true,
                     (Anchor::File, Some(_)) => false,
@@ -902,7 +955,7 @@ impl App {
         };
 
         let mut entries = Vec::new();
-        for file in &self.files {
+        for file in &self.all_files {
             let mut after_header = Vec::new();
             let mut positioned: Vec<((usize, usize), Entry)> = Vec::new();
             for c in self
@@ -936,7 +989,7 @@ impl App {
 
         // diff に無いファイルのコメント (outdated) は末尾にまとめる
         for c in self.store.comments.iter().filter(submittable) {
-            if !self.files.iter().any(|f| f.path == c.path) {
+            if !self.all_files.iter().any(|f| f.path == c.path) {
                 entries.push(to_entry(c, None));
             }
         }
@@ -1444,6 +1497,86 @@ mod tests {
     }
 
     #[test]
+    fn diff_filter_cycles_all_unstaged_staged() {
+        let (dir, _state, mut app) = committed_app();
+        let mut index = app.repo.index().unwrap();
+        index.add_path(Path::new("a")).unwrap();
+        index.write().unwrap();
+        std::fs::write(dir.path().join("a"), "three\n").unwrap();
+        app.reload();
+
+        assert_eq!(app.diff_view, DiffView::All);
+        assert!(
+            app.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '-' && line.content == "one")
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.diff_view, DiffView::Unstaged);
+        assert_eq!(app.status_message, None);
+        assert!(
+            app.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '-' && line.content == "two")
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.diff_view, DiffView::Staged);
+        assert!(
+            app.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '+' && line.content == "two")
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.diff_view, DiffView::All);
+    }
+
+    #[test]
+    fn approve_uses_all_changes_when_filtered_view_is_empty() {
+        let (_dir, _state, mut app) = committed_app();
+        let mut index = app.repo.index().unwrap();
+        index.add_path(Path::new("a")).unwrap();
+        index.write().unwrap();
+        app.reload();
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.diff_view, DiffView::Unstaged);
+        assert!(app.files.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+        assert!(app.store.approved_diff_hash().is_some());
+    }
+
+    #[test]
+    fn filtering_out_a_commented_file_does_not_mark_comment_outdated() {
+        let (_dir, _state, mut app) = committed_app();
+        app.store
+            .add(
+                "a".into(),
+                Anchor::Lines {
+                    snippet: vec!["+two".into()],
+                    line: Some(1),
+                },
+                "keep this".into(),
+            )
+            .unwrap();
+        app.store.begin_round().unwrap();
+        let mut index = app.repo.index().unwrap();
+        index.add_path(Path::new("a")).unwrap();
+        index.write().unwrap();
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert!(app.files.is_empty());
+        assert_eq!(app.store.comments[0].status, CommentStatus::Open);
+    }
+
+    #[test]
     fn horizontal_navigation_scrolls_one_column() {
         let (_dir, mut app) = app_with(vec![file("a", vec![hunk(vec![line('+', "long")])])]);
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
@@ -1883,7 +2016,7 @@ mod tests {
         assert_eq!(app.store.comments[0].status, CommentStatus::Open);
 
         // 対象行が消えた diff に入れ替える → outdated へ
-        app.set_files(vec![file("a", vec![hunk(vec![line('+', "rewritten")])])]);
+        app.set_all_files(vec![file("a", vec![hunk(vec![line('+', "rewritten")])])]);
         assert_eq!(app.store.comments[0].status, CommentStatus::Outdated);
 
         // outdated も次の submit に含まれる

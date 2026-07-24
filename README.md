@@ -97,6 +97,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `Ctrl+d` / `Ctrl+u` | half page down / up (cursor keeps its screen position) |
 | `Space` | page down |
 | `h` / `l`, `←` / `→` | scroll diff text left / right |
+| `Tab` | switch diff mode through all / unstaged / staged |
 | `z` / `Z` | fold current file / expand all files |
 | `gg` / `G` | top / bottom |
 | `v` | start line selection |

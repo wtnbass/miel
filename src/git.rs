@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use git2::{Delta, DiffFindOptions, DiffOptions, Repository};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
@@ -29,11 +30,13 @@ pub enum FileStatus {
     Untracked,
 }
 
+#[derive(Clone)]
 pub struct Hunk {
     pub header: String,
     pub lines: Vec<DiffLine>,
 }
 
+#[derive(Clone)]
 pub struct DiffLine {
     pub origin: char,
     pub old_lineno: Option<u32>,
@@ -41,8 +44,45 @@ pub struct DiffLine {
     pub content: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffView {
+    All,
+    Unstaged,
+    Staged,
+}
+
+impl DiffView {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Unstaged,
+            Self::Unstaged => Self::Staged,
+            Self::Staged => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Unstaged => "unstaged",
+            Self::Staged => "staged",
+        }
+    }
+
+    pub fn empty_message(self) -> &'static str {
+        match self {
+            Self::All => "no uncommitted changes",
+            Self::Unstaged => "no unstaged changes",
+            Self::Staged => "no staged changes",
+        }
+    }
+}
+
 // 未コミットの全変更 (HEAD vs working tree + untracked) を集める。
 pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
+    collect_diff_for(repo, DiffView::All)
+}
+
+pub fn collect_diff_for(repo: &Repository, view: DiffView) -> Result<Vec<FileDiff>> {
     let head_tree = match repo.head() {
         Ok(head) => Some(head.peel_to_tree()?),
         // unborn HEAD (コミットがまだない) は全ファイルが untracked 扱いになる
@@ -50,14 +90,25 @@ pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
     };
 
     let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true);
-    let mut diff = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))?;
-    // for_untracked: workdir 側の rename は「削除 + untracked」として現れるため
-    diff.find_similar(Some(
-        DiffFindOptions::new().renames(true).for_untracked(true),
-    ))?;
+    if view != DiffView::Staged {
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+    }
+    let mut diff = match view {
+        DiffView::All => {
+            repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))?
+        }
+        DiffView::Unstaged => repo.diff_index_to_workdir(None, Some(&mut opts))?,
+        DiffView::Staged => repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?,
+    };
+    let mut find = DiffFindOptions::new();
+    find.renames(true);
+    // workdir 側の rename は「削除 + untracked」として現れる。
+    if view != DiffView::Staged {
+        find.for_untracked(true);
+    }
+    diff.find_similar(Some(&mut find))?;
 
     let files = RefCell::new(Vec::<FileDiff>::new());
     diff.foreach(
@@ -237,6 +288,66 @@ mod tests {
         let new = files.iter().find(|f| f.path == "new.txt").unwrap();
         assert!(matches!(new.status, FileStatus::Untracked));
         assert_eq!(new.hunks[0].lines[0].content, "hi");
+    }
+
+    #[test]
+    fn filters_staged_and_unstaged_changes() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "base\n");
+        commit_all(&repo);
+
+        write(&repo, "a.txt", "staged\n");
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        write(&repo, "a.txt", "unstaged\n");
+        write(&repo, "new.txt", "untracked\n");
+
+        let staged = collect_diff_for(&repo, DiffView::Staged).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].path, "a.txt");
+        assert!(
+            staged[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '+' && line.content == "staged")
+        );
+
+        let unstaged = collect_diff_for(&repo, DiffView::Unstaged).unwrap();
+        assert_eq!(unstaged.len(), 2);
+        let a = unstaged.iter().find(|file| file.path == "a.txt").unwrap();
+        assert!(
+            a.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '-' && line.content == "staged")
+        );
+        assert!(
+            a.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '+' && line.content == "unstaged")
+        );
+        assert!(
+            unstaged
+                .iter()
+                .any(|file| file.path == "new.txt" && matches!(file.status, FileStatus::Untracked))
+        );
+
+        let all = collect_diff_for(&repo, DiffView::All).unwrap();
+        let a = all.iter().find(|file| file.path == "a.txt").unwrap();
+        assert!(
+            a.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '-' && line.content == "base")
+        );
+        assert!(
+            a.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '+' && line.content == "unstaged")
+        );
     }
 
     #[test]

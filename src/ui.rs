@@ -25,7 +25,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if app.rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("no uncommitted changes").centered().dim(),
+            Paragraph::new(app.diff_view.empty_message())
+                .centered()
+                .dim(),
             main_area,
         );
     } else {
@@ -419,7 +421,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
     } else {
         Line::from(
-            " z fold · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
+            " Tab mode · z fold · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
         )
         .dim()
     };
@@ -431,7 +433,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     if app.store.approved_diff_hash().is_some() {
         right.push("approved ".green().bold());
     }
-    right.push(" ".into());
+    right.push(format!("mode: {} ", app.diff_view.label()).cyan().bold());
 
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
@@ -464,6 +466,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("l / Right", "scroll right"),
         Line::default(),
         Line::from("Review").cyan().bold(),
+        help_entry("Tab", "switch diff mode: all / unstaged / staged"),
         help_entry("z", "fold or unfold current file"),
         help_entry("Z", "expand all files"),
         help_entry("v", "start line selection"),
