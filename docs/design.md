@@ -122,7 +122,7 @@ Approve 前なら state とレビュー履歴を generation ごとの backup へ
 generation の単調増加値はリセットしない。
 
 backup の保存数または保存期間を制限する prune は未実装である。
-追跡状況は [backlog](issue/backlog-runtime.md) を参照する。
+追跡状況は [Issue](ISSUE.md) を参照する。
 
 関連する判断は [ADR 0005](adr/0005-clean-up-review-state-when-head-changes.md) を参照する。
 
@@ -187,7 +187,7 @@ skill はバイナリへ埋め込み、既定では利用者の agent 設定へ�
 Linux と macOS の release binary を GitHub Releases へ添付する。
 Nix flake は package、app、overlay、development shell を提供する。
 
-配布作業の残項目は [distribution issue](issue/distribution.md) を参照する。
+配布作業の残項目は [Issue](ISSUE.md) を参照する。
 関連する判断は [ADR 0007](adr/0007-distribute-through-releases-cargo-and-nix.md) を参照する。
 
 ## モジュール境界

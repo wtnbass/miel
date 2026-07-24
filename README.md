@@ -142,4 +142,4 @@ Agent-writable state lives under the system temporary directory: `agent.json` st
 
 ## Status
 
-Pre-release, under active dogfooding. See the [current design](docs/design.md), [architecture decisions](docs/adr/README.md), and [open work](docs/issue/README.md) (Japanese).
+Pre-release, under active dogfooding. See the [current design](docs/design.md), [architecture decisions](docs/adr/README.md), and [open issues](docs/ISSUE.md) (Japanese).
