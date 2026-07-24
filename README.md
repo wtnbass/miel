@@ -98,6 +98,8 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `Ctrl+d` / `Ctrl+u` | half page down / up (cursor keeps its screen position) |
 | `Space` | page down |
 | `h` / `l`, `←` / `→` | scroll diff text left / right |
+| `Ctrl+b` | show or hide the file tree sidebar |
+| `Ctrl+w h` / `Ctrl+w l` | focus the file tree / diff pane |
 | `Tab` | switch diff mode through all / unstaged / staged |
 | `z` | mark current file viewed or unviewed |
 | `gg` / `G` | top / bottom |
@@ -117,6 +119,8 @@ In comment input: `Enter` saves; `Ctrl+j` inserts a newline; `Ctrl+h` or `Backsp
 `Ctrl+Enter` also inserts a newline when the terminal path supports the kitty keyboard protocol; otherwise it is indistinguishable from `Enter`.
 
 Mouse: wheel to scroll, click to move the cursor, click anywhere on a file header to toggle viewed, drag to select lines, double-click to start a comment.
+
+In the file tree, use `j` / `k` to move without changing the diff, `h` / `l` to collapse or expand directories, and `Enter` or `l` on a file to open it in the diff pane. Clicking directories toggles them; clicking a file opens it.
 
 ## Files
 

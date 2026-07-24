@@ -1,13 +1,14 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, COMMENT_PREFIX_WIDTH, Confirm, InputState, Row, comment_content_width, wrap_text,
+    App, COMMENT_PREFIX_WIDTH, Confirm, InputState, Pane, Row, comment_content_width, wrap_text,
 };
+use crate::file_tree::{Node, NodeKind};
 use crate::git::{FileDiff, FileStatus};
 use crate::highlight;
 use crate::state::{Comment, CommentStatus};
@@ -17,27 +18,165 @@ const ADD_EMPH_BG: Color = Color::Rgb(0, 95, 0);
 const DEL_BG: Color = Color::Rgb(70, 0, 0);
 const DEL_EMPH_BG: Color = Color::Rgb(135, 0, 10);
 const FILE_HEADER_BG: Color = Color::Rgb(40, 46, 58);
+const CURRENT_FILE_BG: Color = Color::Rgb(32, 38, 48);
+const SIDEBAR_WIDTH: u16 = 32;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main_area, status_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    app.resize(main_area.width, main_area.height);
+    let (sidebar_area, diff_area) = if app.sidebar_visible {
+        let width = SIDEBAR_WIDTH.min(main_area.width.saturating_sub(1));
+        let [sidebar, diff] =
+            Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(main_area);
+        app.sidebar_width = width;
+        (Some(sidebar), diff)
+    } else {
+        app.sidebar_width = 0;
+        (None, main_area)
+    };
+    app.resize(diff_area.width, diff_area.height);
 
     if app.rows.is_empty() {
         frame.render_widget(
             Paragraph::new(app.diff_view.empty_message())
                 .centered()
                 .dim(),
-            main_area,
+            diff_area,
         );
     } else {
-        draw_diff(frame, app, main_area);
+        draw_diff(frame, app, diff_area);
+    }
+    if let Some(area) = sidebar_area {
+        draw_sidebar(frame, app, area);
     }
     draw_status_line(frame, app, status_area);
 
     if app.show_help {
         draw_help(frame, app);
     }
+}
+
+fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let border_style = if app.focus == Pane::Tree {
+        Style::default().cyan().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().dim()
+    };
+    let block = Block::bordered()
+        .title(" Files ")
+        .border_style(border_style);
+    let inner = block.inner(area);
+    app.tree_viewport_height = inner.height as usize;
+    app.sync_tree_to_current_file();
+    app.file_tree
+        .ensure_cursor_visible(app.tree_viewport_height);
+
+    let current = app.current_file_path().map(str::to_string);
+    let cursor = app.file_tree.cursor;
+    let scroll = app.file_tree.scroll;
+    let nodes: Vec<Node> = app
+        .file_tree
+        .visible_nodes()
+        .skip(scroll)
+        .take(inner.height as usize)
+        .cloned()
+        .collect();
+    let lines = nodes
+        .iter()
+        .enumerate()
+        .map(|(row, node)| {
+            tree_line(
+                app,
+                node,
+                inner.width as usize,
+                app.focus == Pane::Tree && scroll + row == cursor,
+                current.as_deref() == Some(node.path.as_str()),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn tree_line(app: &App, node: &Node, width: usize, selected: bool, current: bool) -> Line<'static> {
+    let indent = "  ".repeat(node.depth);
+    let (label, badges, color) = match node.kind {
+        NodeKind::Directory => {
+            let disclosure = if app.file_tree.is_expanded(&node.path) {
+                "▾"
+            } else {
+                "▸"
+            };
+            (
+                format!("{indent}{disclosure} {}/", node.name),
+                String::new(),
+                None,
+            )
+        }
+        NodeKind::File { file_index } => {
+            let Some(file) = app.files.get(file_index) else {
+                return Line::default();
+            };
+            let (status, color) = match file.status {
+                FileStatus::Added => ("A", Color::Green),
+                FileStatus::Modified => ("M", Color::Yellow),
+                FileStatus::Deleted => ("D", Color::Red),
+                FileStatus::Renamed => ("R", Color::Cyan),
+                FileStatus::Untracked => ("?", Color::Green),
+            };
+            let mut badges = String::new();
+            if app.is_file_viewed(file_index) {
+                badges.push_str(" ✓");
+            }
+            let comments = app.unresolved_comment_count(&file.path);
+            if comments > 0 {
+                badges.push_str(&format!(" ●{comments}"));
+            }
+            (
+                format!("{indent}  {status} {}", node.name),
+                badges,
+                Some(color),
+            )
+        }
+    };
+
+    let badge_width = badges.width().min(width);
+    let label_width = width.saturating_sub(badge_width);
+    let label = truncate_with_ellipsis(&label, label_width);
+    let padding = width.saturating_sub(label.width() + badge_width);
+    let mut style = color
+        .map(|color| Style::default().fg(color))
+        .unwrap_or_default();
+    if current {
+        style = style.bg(CURRENT_FILE_BG).add_modifier(Modifier::BOLD);
+    }
+    if selected {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    Line::from(format!("{label}{}{badges}", " ".repeat(padding))).style(style)
+}
+
+fn truncate_with_ellipsis(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let target = width - 1;
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if used + char_width > target {
+            break;
+        }
+        used += char_width;
+        result.push(ch);
+    }
+    result.push('…');
+    result
 }
 
 // カーソルの上下に保つ余白行数 (vim / helix の scrolloff 相当)
@@ -419,9 +558,12 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(" j/k extend · c comment · Esc cancel ").dim()
     } else if app.on_comment_header() {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
+    } else if app.focus == Pane::Tree {
+        Line::from(" j/k move · h/l collapse/open · Enter select · Ctrl+w l diff · Ctrl+b hide ")
+            .dim()
     } else {
         Line::from(
-            " Tab mode · z viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
+            " Ctrl+b files · Tab mode · z viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
         )
         .dim()
     };
@@ -464,6 +606,18 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("Space", "page down"),
         help_entry("h / Left", "scroll left"),
         help_entry("l / Right", "scroll right"),
+        help_entry("Ctrl+b", "show or hide file tree"),
+        help_entry("Ctrl+w h", "focus file tree"),
+        help_entry("Ctrl+w l", "focus diff"),
+        Line::default(),
+        Line::from("File tree").cyan().bold(),
+        help_entry("j / Down", "next node"),
+        help_entry("k / Up", "previous node"),
+        help_entry("h / Left", "collapse directory or move to parent"),
+        help_entry("l / Right", "expand directory or open file"),
+        help_entry("Enter", "toggle directory or open file"),
+        help_entry("gg", "first node"),
+        help_entry("G", "last node"),
         Line::default(),
         Line::from("Review").cyan().bold(),
         help_entry("Tab", "switch diff mode: all / unstaged / staged"),
@@ -685,6 +839,74 @@ mod tests {
     fn newline_hint_only_offers_enhanced_modifiers_when_available() {
         assert_eq!(newline_key_hint(true), "Ctrl+j or Ctrl+Enter");
         assert_eq!(newline_key_hint(false), "Ctrl+j");
+    }
+
+    #[test]
+    fn sidebar_is_hidden_initially_and_renders_at_fixed_width_when_opened() {
+        let (_dir, mut app) = rendering_app(Some("review this"));
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            !buffer_lines(&terminal)
+                .iter()
+                .any(|line| line.contains("Files"))
+        );
+
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('b'),
+            ratatui::crossterm::event::KeyModifiers::CONTROL,
+        ));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let lines = buffer_lines(&terminal);
+        assert!(lines[0].starts_with("┌ Files "));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("M a.txt") && line.contains("●1"))
+        );
+        assert_eq!(app.sidebar_width, 32);
+        assert_eq!(app.viewport_width, 48);
+    }
+
+    #[test]
+    fn open_sidebar_keeps_a_diff_column_on_narrow_terminals() {
+        let (_dir, mut app) = rendering_app(None);
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('b'),
+            ratatui::crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        assert_eq!(app.sidebar_width, 19);
+        assert_eq!(app.viewport_width, 1);
+    }
+
+    #[test]
+    fn tree_labels_truncate_by_terminal_width() {
+        assert_eq!(truncate_with_ellipsis("abcdef", 4), "abc…");
+        assert_eq!(truncate_with_ellipsis("あいう", 5), "あい…");
+        assert_eq!(truncate_with_ellipsis("abc", 0), "");
+    }
+
+    #[test]
+    fn current_tree_file_uses_bold_text_and_background() {
+        let (_dir, app) = rendering_app(None);
+        let node = Node {
+            path: "a.txt".into(),
+            name: "a.txt".into(),
+            depth: 0,
+            kind: NodeKind::File { file_index: 0 },
+        };
+
+        let line = tree_line(&app, &node, 30, false, true);
+
+        assert_eq!(line.style.bg, Some(CURRENT_FILE_BG));
+        assert!(line.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

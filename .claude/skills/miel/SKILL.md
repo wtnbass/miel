@@ -12,10 +12,10 @@ Use miel's commands as the protocol boundary. Do not edit miel's XDG state, even
 1. Run `miel wait` and wait for the Markdown event on stdout.
 2. Read the `miel-event` field in the frontmatter.
 3. Handle the event:
-   - `review`: address every applicable comment, run proportionate verification, then run `miel done`. During this review response, do not stage or commit changes. Return to step 1 after `miel done`.
+   - `review`: address every applicable comment, run proportionate verification, then run `miel done --wait`. During this review response, do not stage or commit changes. Read the next event from the command's stdout and return to step 2.
    - `approved`: end the review loop. Do not stage or commit automatically; follow a later explicit user instruction if they want git operations.
    - `cancelled`: end the review loop because HEAD changed. Do not treat cancellation as approval.
 
-If another review arrived while you were working, `miel done` reports `next event available`; run `miel wait` again immediately. Otherwise it reports `waiting for next event`, and `miel wait` blocks until the human submits, approves, or changes HEAD.
+Keep a long-running `miel wait` or `miel done --wait` process active when the tool runner yields before the command exits. Resume the same process with the longest supported wait interval. Do not relaunch the command, add `--timeout`, or poll with `miel review`. Avoid progress messages for empty polls unless the host requires them.
 
-Use `miel review` only as a read-only fallback when blocking `miel wait` is unavailable. Never run `miel done` unless a `review` event is active and its requested changes and verification are complete.
+Use `miel review` only as a read-only fallback when blocking commands are unavailable. Never run `miel done` or `miel done --wait` unless a `review` event is active and its requested changes and verification are complete.

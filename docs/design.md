@@ -145,6 +145,18 @@ viewed file はヘッダを残して本文とコメントを折り畳み、repos
 リロード、表示モード切り替え、TUI の再起動では hash が同じ file の viewed 状態を維持し、内容、status、path が変わった file は unviewed に戻す。
 viewed は確認範囲を示す表示状態であり、ファイル単位の Approve ではない。
 
+file tree sidebar は初期状態では非表示とし、`Ctrl+b` で表示または非表示にする。
+表示時は tree、非表示時は diff へ focus し、表示中は `Ctrl+w h` と `Ctrl+w l` で pane 間を移動する。
+sidebar は 32 columns の左右分割で、現在の diff mode に含まれる変更 file を directory-first の辞書順で表示する。
+diff pane の file も同じ順序で表示する。
+
+tree の file node は status、viewed、未解決 comment 数を表示し、現在 diff で選択している file を太字にする。
+directory node は配下の状態を集約しない。
+tree cursor の移動は diff の位置を変えず、file node で `Enter` または `l` を押すと file header へ移動して diff に focus する。
+directory は `h`、`l`、`Enter` で移動、展開、折り畳みを行う。
+directory の展開状態は reload と表示 mode 切り替えをまたいで TUI セッション内だけで保持する。
+tree focus 中も `Tab` は表示 mode を切り替え、viewed の変更は diff pane の `z` だけで行う。
+
 コメント入力は TUI 内にインラインで展開する。
 確定は `Enter`、改行は常に `Ctrl+j`、キャンセルは `Esc` とする。
 kitty keyboard protocol を検出できた端末経路では `Ctrl+Enter` も改行として扱い、入力中の案内へ表示する。
@@ -155,6 +167,8 @@ kitty keyboard protocol を検出できた端末経路では `Ctrl+Enter` も改
 
 マウスはスクロール、行選択、範囲選択、コメント開始の補助入力として扱う。
 file header は行全体をクリック領域とし、その file の viewed 状態を切り替える。
+sidebar では directory click、file click、scroll を扱う。
+file click は対象 file の header へ移動して diff に focus する。
 入力中と確認 dialog の表示中はマウス操作を無視する。
 
 ステータスラインの操作結果は、次のキー入力、クリック、ドラッグ、またはマウススクロールで消す。
@@ -166,7 +180,7 @@ filesystem watcher の access event は非破壊の読み取りを表すため�
 表示モードの切り替えでは操作結果メッセージを表示しない。
 メッセージを時間で自動消去しない。
 
-関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md) を参照する。
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md) を参照する。
 
 ## project skill
 
@@ -197,6 +211,7 @@ Nix flake は package、app、overlay、development shell を提供する。
 - `src/main.rs` は端末 setup、TUI event loop、agent 向け subcommand の入口を担う。
 - `src/app.rs` はアプリ状態、キー処理、Approve、HEAD 変更時の cleanup を担う。
 - `src/event.rs` は event metadata、hash、terminal event の Markdown 生成を担う。
+- `src/file_tree.rs` は path の directory 階層、展開状態、可視 node、tree cursor を扱う。
 - `src/runtime.rs` は XDG state、event payload と manifest、agent cursor、waiter、backup を扱う。
 - `src/state.rs` はコメント、round、session、generation、承認 hash を永続化する。
 - `src/review.rs` は review event の Markdown 生成と履歴の rotation を担う。

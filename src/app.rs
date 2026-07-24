@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
+use crate::file_tree::{FileTree, compare_paths};
 use crate::git::{self, DiffView, FileDiff};
 use crate::highlight::{FileHighlight, Highlighter};
 use crate::review::{self, Entry};
@@ -74,6 +75,12 @@ pub enum Confirm {
     ApproveWithComments,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Tree,
+    Diff,
+}
+
 pub struct App {
     repo: Repository,
     workdir: PathBuf,
@@ -101,6 +108,11 @@ pub struct App {
     pub fs_changed: bool,
     pub agent_done: bool,
     pub pending_editor: Option<(String, PathBuf, u32)>,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub tree_viewport_height: usize,
+    pub focus: Pane,
+    pub file_tree: FileTree,
     // 直近の描画で sticky ヘッダが出ていたか (クリック位置 → 行の変換に必要)
     pub last_sticky: bool,
     last_click: Option<(Instant, usize)>,
@@ -110,6 +122,7 @@ pub struct App {
     // path -> viewed にした時点の All file diff hash。
     viewed_files: HashMap<String, String>,
     pending_g: bool,
+    pending_window: bool,
 }
 
 impl App {
@@ -147,6 +160,11 @@ impl App {
             fs_changed: false,
             agent_done: false,
             pending_editor: None,
+            sidebar_visible: false,
+            sidebar_width: 0,
+            tree_viewport_height: 0,
+            focus: Pane::Diff,
+            file_tree: FileTree::default(),
             last_sticky: false,
             last_click: None,
             drag_origin: None,
@@ -154,6 +172,7 @@ impl App {
             highlighter: Highlighter::new(),
             viewed_files: HashMap::new(),
             pending_g: false,
+            pending_window: false,
         };
         app.sync_session();
         app.set_all_files(files);
@@ -222,15 +241,45 @@ impl App {
             self.handle_help_key(key);
             return;
         }
+        if self.pending_window {
+            self.pending_window = false;
+            match key.code {
+                KeyCode::Char('h') if self.sidebar_visible => self.focus_tree(),
+                KeyCode::Char('l') => self.focus = Pane::Diff,
+                _ => {}
+            }
+            return;
+        }
         if self.pending_g {
             self.pending_g = false;
             if key.code == KeyCode::Char('g') {
-                self.cursor = 0;
+                if self.focus == Pane::Tree {
+                    self.file_tree.set_cursor(0);
+                } else {
+                    self.cursor = 0;
+                }
             }
             return;
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('b') && ctrl {
+            self.toggle_sidebar();
+            return;
+        }
+        if key.code == KeyCode::Char('w') && ctrl {
+            self.pending_window = true;
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.cycle_diff_view();
+            return;
+        }
+        if self.focus == Pane::Tree {
+            self.handle_tree_key(key);
+            return;
+        }
+
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
@@ -265,7 +314,6 @@ impl App {
             KeyCode::Char('K') => self.jump(-1, Row::is_hunk_start),
             KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
             KeyCode::Char('z') => self.toggle_file_viewed(),
-            KeyCode::Tab => self.cycle_diff_view(),
             KeyCode::Char('v') => self.toggle_select(),
             KeyCode::Char('c') | KeyCode::Enter => self.open_comment_input(),
             KeyCode::Char('C') => self.open_file_comment_input(),
@@ -281,6 +329,71 @@ impl App {
             }
             KeyCode::Char('r') => self.reload(),
             _ => {}
+        }
+    }
+
+    fn handle_tree_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') if key.modifiers.is_empty() => self.should_quit = true,
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                self.help_scroll = 0;
+            }
+            KeyCode::Esc => self.focus = Pane::Diff,
+            KeyCode::Char('j') | KeyCode::Down if key.modifiers.is_empty() => {
+                self.file_tree.move_cursor(1)
+            }
+            KeyCode::Char('k') | KeyCode::Up if key.modifiers.is_empty() => {
+                self.file_tree.move_cursor(-1)
+            }
+            KeyCode::Char('h') | KeyCode::Left if key.modifiers.is_empty() => {
+                self.file_tree.collapse_or_parent()
+            }
+            KeyCode::Char('l') | KeyCode::Right if key.modifiers.is_empty() => {
+                if let Some(file) = self.file_tree.expand_or_open() {
+                    self.open_tree_file(file);
+                }
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                if let Some(file) = self.file_tree.selected_file() {
+                    self.open_tree_file(file);
+                } else {
+                    self.file_tree.toggle_directory();
+                }
+            }
+            KeyCode::Char('g') => self.pending_g = true,
+            KeyCode::Char('G') => self.file_tree.move_cursor(isize::MAX),
+            _ => {}
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_visible = !self.sidebar_visible;
+        if self.sidebar_visible {
+            self.focus_tree();
+        } else {
+            self.focus = Pane::Diff;
+            self.sidebar_width = 0;
+        }
+    }
+
+    fn focus_tree(&mut self) {
+        self.focus = Pane::Tree;
+        if let Some(path) = self.current_file_path().map(str::to_string) {
+            self.file_tree.focus_path(&path);
+        }
+    }
+
+    fn open_tree_file(&mut self, file: usize) {
+        if let Some(header) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::File(index) if *index == file))
+        {
+            self.cursor = header;
+            self.scroll = self.scroll.min(header);
+            self.select_anchor = None;
+            self.focus = Pane::Diff;
         }
     }
 
@@ -369,12 +482,53 @@ impl App {
             }
             return;
         }
+        let in_sidebar = self.sidebar_visible && mouse.column < self.sidebar_width;
+        if in_sidebar {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    self.focus = Pane::Tree;
+                    self.file_tree.move_cursor(3);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.focus = Pane::Tree;
+                    self.file_tree.move_cursor(-3);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.tree_mouse_down(mouse.column, mouse.row)
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.focus = Pane::Diff;
         match mouse.kind {
             MouseEventKind::ScrollDown => self.page_move(3),
             MouseEventKind::ScrollUp => self.page_move(-3),
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(mouse.row),
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(mouse.row),
             _ => {}
+        }
+    }
+
+    fn tree_mouse_down(&mut self, screen_column: u16, screen_row: u16) {
+        // The bordered sidebar has one row above and below its content.
+        if screen_column == 0
+            || screen_column >= self.sidebar_width.saturating_sub(1)
+            || screen_row == 0
+            || screen_row as usize > self.tree_viewport_height
+        {
+            return;
+        }
+        let cursor = self.file_tree.scroll + screen_row as usize - 1;
+        if cursor >= self.file_tree.visible_len() {
+            return;
+        }
+        self.file_tree.set_cursor(cursor);
+        self.focus = Pane::Tree;
+        if let Some(file) = self.file_tree.selected_file() {
+            self.open_tree_file(file);
+        } else {
+            self.file_tree.toggle_directory();
         }
     }
 
@@ -815,6 +969,27 @@ impl App {
         ))
     }
 
+    pub fn current_file_path(&self) -> Option<&str> {
+        let file = self.rows.get(self.cursor)?.file_index();
+        self.files.get(file).map(|file| file.path.as_str())
+    }
+
+    pub fn unresolved_comment_count(&self, path: &str) -> usize {
+        self.store
+            .comments
+            .iter()
+            .filter(|comment| comment.path == path && comment.status != CommentStatus::Resolved)
+            .count()
+    }
+
+    pub fn sync_tree_to_current_file(&mut self) {
+        if self.focus == Pane::Diff
+            && let Some(path) = self.current_file_path().map(str::to_string)
+        {
+            self.file_tree.focus_path(&path);
+        }
+    }
+
     pub fn selection_range(&self) -> Option<(usize, usize)> {
         let anchor = self.select_anchor?;
         Some((anchor.min(self.cursor), anchor.max(self.cursor)))
@@ -858,11 +1033,39 @@ impl App {
         self.set_display_files(display_files);
     }
 
-    fn set_display_files(&mut self, files: Vec<FileDiff>) {
+    fn set_display_files(&mut self, mut files: Vec<FileDiff>) {
+        let current_path = self.current_file_path().map(str::to_string);
+        let tree_path = self.file_tree.selected().map(|node| node.path.clone());
+        files.sort_by(|left, right| compare_paths(&left.path, &right.path));
         self.files = files;
         self.scroll_horizontal(0);
         self.highlights.clear();
         self.refresh_rows();
+        if let Some(path) = current_path.as_deref()
+            && let Some(file) = self.files.iter().position(|file| file.path == path)
+            && let Some(header) = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::File(index) if *index == file))
+        {
+            self.cursor = header;
+        }
+        self.file_tree.rebuild(
+            self.files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| (file.path.clone(), index)),
+        );
+        let tree_path_retained = tree_path.as_deref().is_some_and(|path| {
+            self.file_tree
+                .selected()
+                .is_some_and(|node| node.path == path)
+        });
+        if (self.focus == Pane::Diff || !tree_path_retained)
+            && let Some(path) = self.current_file_path().map(str::to_string)
+        {
+            self.file_tree.focus_path(&path);
+        }
     }
 
     // open コメントのうち、対象行 (またはファイル) が diff から消えたものを outdated にする。
@@ -1484,6 +1687,75 @@ mod tests {
         assert!(matches!(app.rows[app.cursor], Row::File(1)));
         app.move_cursor(-1);
         assert!(matches!(app.rows[app.cursor], Row::Line(0, 1, 0)));
+    }
+
+    #[test]
+    fn sidebar_starts_hidden_and_ctrl_b_toggles_visibility_and_focus() {
+        let (_dir, mut app) = app();
+        assert!(!app.sidebar_visible);
+        assert_eq!(app.focus, Pane::Diff);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(app.sidebar_visible);
+        assert_eq!(app.focus, Pane::Tree);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(!app.sidebar_visible);
+        assert_eq!(app.focus, Pane::Diff);
+    }
+
+    #[test]
+    fn tree_cursor_does_not_move_diff_until_file_is_opened() {
+        let (_dir, mut app) = app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.current_file_path(), Some("a"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.file_tree.selected().unwrap().path, "b");
+        assert_eq!(app.current_file_path(), Some("a"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Pane::Diff);
+        assert_eq!(app.current_file_path(), Some("b"));
+    }
+
+    #[test]
+    fn diff_files_follow_tree_directory_first_order() {
+        let (_dir, app) = app_with(vec![
+            file("README.md", Vec::new()),
+            file("src/ui.rs", Vec::new()),
+            file("docs/adr/0001.md", Vec::new()),
+            file("docs/design.md", Vec::new()),
+            file("Cargo.toml", Vec::new()),
+            file("src/app.rs", Vec::new()),
+        ]);
+
+        let paths: Vec<&str> = app.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "docs/adr/0001.md",
+                "docs/design.md",
+                "src/app.rs",
+                "src/ui.rs",
+                "Cargo.toml",
+                "README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn ctrl_w_h_and_l_move_between_visible_panes() {
+        let (_dir, mut app) = app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Pane::Diff);
+        assert!(app.sidebar_visible);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Pane::Tree);
     }
 
     #[test]

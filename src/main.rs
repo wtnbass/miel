@@ -1,5 +1,6 @@
 mod app;
 mod event;
+mod file_tree;
 mod git;
 mod highlight;
 mod review;
