@@ -17,12 +17,18 @@ GitHub Releases、crates.io、Nix flake の三経路から、利用者が miel �
 
 - [ ] GitHub Actions の release workflow を追加する。
 - [ ] Linux と macOS の artifact を生成して release へ添付する。
-- [ ] crate metadata と公開対象ファイルを確認する。
+- [x] crate metadata と MIT ライセンスを追加する。
+- [ ] crate の公開対象ファイルを整理する。
 - [ ] crates.io へ初回 publish する。
 - [ ] Nix flake の package、app、overlay、development shell を公開環境で確認する。
 - [ ] 各導入経路を clean environment で検証する。
 
+## 次にやること
+
+crates.io へ publish する前のローカル準備として、crate の公開対象ファイルを整理する。
+`cargo package --list` には、実行ファイルの build と test に不要な開発用設定や `Cargo.toml.orig` が含まれている。
+必要な source、test、埋め込み asset、README、ライセンスを残したうえで、`cargo package` の検証 build と、生成した package を展開した状態での `cargo test` が成功することを確認する。
+
 ## 関連
 
 - [ADR 0007](../adr/0007-distribute-through-releases-cargo-and-nix.md)
-

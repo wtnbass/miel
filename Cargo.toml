@@ -2,6 +2,11 @@
 name = "miel"
 version = "0.1.0"
 edition = "2024"
+description = "Diff review TUI for working with coding agents"
+homepage = "https://github.com/wtnbass/miel"
+repository = "https://github.com/wtnbass/miel"
+readme = "README.md"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.103"
