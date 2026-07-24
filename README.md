@@ -22,7 +22,7 @@ problem spots → comment (c) → submit (S)
   ↓
 agent runs `miel wait` and receives the next review (or `miel review` to print the latest)
   ↓
-agent edits → `miel done` → miel notifies you → reload (r)
+agent edits → `miel done --wait` → miel notifies you → reload (r)
   → addressed comments become outdated → resolve (x) → submit again → …
   ↓
 human approves the current diff (A) — review loop complete, no commit
@@ -72,19 +72,20 @@ Run `miel` anywhere inside a git repository to open the TUI. Agent-facing comman
 | `miel review` | print the latest submitted review |
 | `miel wait` | return the latest unfinished event, or wait for the next event (`--timeout SECONDS` is optional) |
 | `miel done` | complete the active review event and report whether another event is available |
+| `miel done --wait` | complete the active review event and wait for the next event |
 | `miel skill claude [--user] [--force]` | generate `.claude/skills/miel/SKILL.md` (or `~/.claude/skills/miel/SKILL.md` with `--user`) |
 | `miel skill codex [--user] [--force]` | generate `.codex/skills/miel/SKILL.md` (or `~/.codex/skills/miel/SKILL.md` with `--user`) |
 
 `miel wait` emits Markdown with a `miel-event` frontmatter field:
 
-- `review`: address the comments, verify the changes, run `miel done`, then wait again.
+- `review`: address the comments, verify the changes, then run `miel done --wait`.
 - `approved`: end the loop. Git operations require a later explicit instruction.
 - `cancelled`: end the loop because HEAD changed before approval.
 
 Generated review headings, status markers, history notes, and instructions are in English.
 Comment bodies are preserved in the language entered by the reviewer.
 
-The mailbox is latest-wins. A review submitted before `miel wait` is returned immediately, and multiple unclaimed reviews collapse to the newest cumulative review. An active review is redelivered until `miel done` completes it. Only one agent may wait in a repository at a time.
+The mailbox is latest-wins. A review submitted before `miel wait` is returned immediately, and multiple unclaimed reviews collapse to the newest cumulative review. An active review is redelivered until `miel done` or `miel done --wait` completes it. Only one agent may wait in a repository at a time.
 
 ## Keymap
 

@@ -73,9 +73,11 @@ review event の見出し、状態表示、履歴注記、エージェント向�
 
 TUI は `review`、`approved`、`cancelled` の Markdown event を発行する。
 `miel wait` は未完了の event を stdout へ返し、event がなければ次の event まで待機する。
+待機中は XDG state の repository directory を filesystem notification で監視し、通知が使えない場合と取りこぼし対策に限って一秒間隔で確認する。
 `miel review` は skill を使わないエージェントや人間の確認用に最新の review を表示する。
 
-review event を受け取ったエージェントは、修正と検証を終えてから `miel done` を実行する。
+review event を受け取ったエージェントは、修正と検証を終えてから `miel done --wait` を実行する。
+`miel done --wait` は active review の完了を記録し、そのまま次の event まで待機する。
 approved と cancelled は terminal event であり、返した時点で完了する。
 
 event は単調増加する generation で識別する。
@@ -84,7 +86,7 @@ payload を先に保存し、hash を含む ready manifest を atomic rename で
 
 mailbox は latest-wins とする。
 未処理の review が複数あれば、累積内容を持つ最新世代だけを返す。
-処理中の review は `miel done` まで再配信し、その間に届いた次の review または terminal event は完了後に返す。
+処理中の review は `miel done` または `miel done --wait` まで再配信し、その間に届いた次の review または terminal event は完了後に返す。
 同一リポジトリで二つ目の waiter はエラーにする。
 
 関連する判断は [ADR 0003](adr/0003-use-a-latest-wins-markdown-mailbox.md) を参照する。
@@ -171,7 +173,7 @@ filesystem watcher の access event は非破壊の読み取りを表すため�
 `miel skill claude` は `.claude/skills/miel/SKILL.md` を生成し、`.claude/settings.json` の permission allow-list に必要な miel コマンドを追加する。
 `miel skill codex` は `.codex/skills/miel/SKILL.md` を生成する。
 
-生成する skill は、`wait`、review 対応、`done`、terminal event までの共通ループを記載する。
+生成する skill は、`wait`、review 対応、`done --wait`、terminal event までの共通ループを記載する。
 同じ内容の再生成は成功し、異なる既存ファイルは `--force` がない限り保護する。
 skill はバイナリへ埋め込み、既定では利用者の agent 設定へ自動インストールしない。
 

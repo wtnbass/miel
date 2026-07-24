@@ -7,7 +7,7 @@ use git2::Repository;
 use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../assets/miel-skill.md");
-// miel wait / miel done は skill のループが毎ラウンド実行するため、
+// miel wait / miel done --wait は skill のループが毎ラウンド実行するため、
 // Claude Code の permission プロンプトを都度出させないよう allow-list へ仕込む。
 const CLAUDE_PERMISSIONS_ALLOW: [&str; 2] = ["Bash(miel wait:*)", "Bash(miel done:*)"];
 

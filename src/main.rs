@@ -131,6 +131,9 @@ fn run_command(
     match args {
         [command] if command == "review" => print!("{}", runtime.read_review()?),
         [command] if command == "done" => println!("{}", runtime.complete_active_review()?),
+        [command, flag] if command == "done" && flag == "--wait" => {
+            print!("{}", runtime.complete_active_review_and_wait(None)?)
+        }
         [command] if command == "wait" => print!("{}", runtime.wait_for_event(None)?),
         [command, flag, seconds] if command == "wait" && flag == "--timeout" => {
             let seconds: u64 = seconds
@@ -158,11 +161,11 @@ fn run_command(
         }
         [flag] if flag == "-h" || flag == "--help" => {
             println!(
-                "miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
+                "miel [review | done [--wait] | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
             );
         }
         _ => anyhow::bail!(
-            "usage: miel [review | done | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
+            "usage: miel [review | done [--wait] | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
         ),
     }
     Ok(())

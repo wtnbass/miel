@@ -1,11 +1,13 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use git2::Repository;
+use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{EventKind, EventMetadata, content_hash};
@@ -29,6 +31,11 @@ struct AgentCursor {
 struct WaiterGuard {
     path: PathBuf,
     _file: File,
+}
+
+struct EventWatcher {
+    _watcher: notify::RecommendedWatcher,
+    receiver: mpsc::Receiver<()>,
 }
 
 impl Drop for WaiterGuard {
@@ -189,6 +196,7 @@ impl Runtime {
 
         let initial_generation = self.read_event().ok().map(|event| event.0.generation);
         let started = std::time::Instant::now();
+        let mut watcher = self.watch_events();
         loop {
             if let Ok((metadata, body)) = self.read_event()
                 && self.should_deliver(&cursor, &metadata, initial_generation)
@@ -212,8 +220,32 @@ impl Runtime {
             if timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 bail!("timed out waiting for the next event");
             }
-            thread::sleep(Duration::from_millis(100));
+            let wait = timeout
+                .map(|limit| limit.saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_secs(1))
+                .min(Duration::from_secs(1));
+            let watcher_disconnected = match watcher.as_ref() {
+                Some(watcher) => match watcher.receiver.recv_timeout(wait) {
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => true,
+                },
+                None => {
+                    thread::sleep(wait);
+                    false
+                }
+            };
+            if watcher_disconnected {
+                watcher = None;
+            }
+            if watcher.is_none() {
+                watcher = self.watch_events();
+            }
         }
+    }
+
+    pub fn complete_active_review_and_wait(&self, timeout: Option<Duration>) -> Result<String> {
+        self.complete_active_review()?;
+        self.wait_for_event(timeout)
     }
 
     pub fn complete_active_review(&self) -> Result<&'static str> {
@@ -288,6 +320,30 @@ impl Runtime {
         };
         lock_waiter(&file)?;
         Ok(WaiterGuard { path, _file: file })
+    }
+
+    fn watch_events(&self) -> Option<EventWatcher> {
+        if !self.dir.is_dir() {
+            return None;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(
+            move |result: notify::Result<notify::Event>| match result {
+                Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+                    let _ = sender.send(());
+                }
+                Err(_) => {
+                    let _ = sender.send(());
+                }
+                _ => {}
+            },
+        )
+        .ok()?;
+        watcher.watch(&self.dir, RecursiveMode::NonRecursive).ok()?;
+        Some(EventWatcher {
+            _watcher: watcher,
+            receiver,
+        })
     }
 
     fn review_paths(&self) -> Result<Vec<PathBuf>> {
@@ -424,6 +480,7 @@ mod tests {
     #[test]
     fn wait_returns_review_published_after_it_starts() {
         let (_state, _repo, runtime) = runtime();
+        fs::create_dir_all(runtime.dir()).unwrap();
         let waiter = runtime.clone();
         let handle =
             thread::spawn(move || waiter.wait_for_event(Some(Duration::from_secs(2))).unwrap());
@@ -474,6 +531,44 @@ mod tests {
         runtime.complete_active_review().unwrap();
         let result = runtime.wait_for_event(Some(Duration::from_millis(120)));
         assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn done_and_wait_returns_next_event() {
+        let (_state, _repo, runtime) = runtime();
+        publish(&runtime, 1, EventKind::Review, Some("session-1"), "one");
+        runtime.wait_for_event(None).unwrap();
+
+        let waiter = runtime.clone();
+        let handle = thread::spawn(move || {
+            waiter
+                .complete_active_review_and_wait(Some(Duration::from_secs(2)))
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert!(runtime.is_done());
+        publish(&runtime, 2, EventKind::Review, Some("session-1"), "two");
+        assert_eq!(handle.join().unwrap(), "two");
+    }
+
+    #[test]
+    fn done_and_wait_returns_terminal_event_already_available() {
+        let (_state, _repo, runtime) = runtime();
+        publish(&runtime, 1, EventKind::Review, Some("session-1"), "review");
+        runtime.wait_for_event(None).unwrap();
+        publish(
+            &runtime,
+            2,
+            EventKind::Approved,
+            Some("session-1"),
+            "approved",
+        );
+        assert_eq!(
+            runtime
+                .complete_active_review_and_wait(Some(Duration::from_millis(100)))
+                .unwrap(),
+            "approved"
+        );
     }
 
     #[test]
