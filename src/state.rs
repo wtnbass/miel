@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -58,10 +59,12 @@ struct StateFile {
     #[serde(default)]
     approved_diff_hash: Option<String>,
     #[serde(default)]
+    viewed_files: HashMap<String, String>,
+    #[serde(default)]
     comments: Vec<Comment>,
 }
 
-// コメントの永続ストア。
+// review state の永続ストア。
 // すべての変更を XDG state の state.json へ即時に書く。
 pub struct Store {
     path: PathBuf,
@@ -73,6 +76,7 @@ pub struct Store {
     next_session_id: u64,
     session_id: Option<String>,
     approved_diff_hash: Option<String>,
+    viewed_files: HashMap<String, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -110,6 +114,7 @@ impl Store {
             next_session_id: file.next_session_id.max(1),
             session_id: file.session_id,
             approved_diff_hash: file.approved_diff_hash,
+            viewed_files: file.viewed_files,
         }
     }
 
@@ -153,6 +158,31 @@ impl Store {
 
     pub fn approved_diff_hash(&self) -> Option<&str> {
         self.approved_diff_hash.as_deref()
+    }
+
+    pub fn viewed_files(&self) -> &HashMap<String, String> {
+        &self.viewed_files
+    }
+
+    pub fn set_viewed(&mut self, path: String, hash: String) -> Result<()> {
+        self.viewed_files.insert(path, hash);
+        self.save()
+    }
+
+    pub fn clear_viewed(&mut self, path: &str) -> Result<()> {
+        self.viewed_files.remove(path);
+        self.save()
+    }
+
+    pub fn sync_viewed(&mut self, current: &HashMap<String, String>) -> Result<bool> {
+        let before = self.viewed_files.len();
+        self.viewed_files
+            .retain(|path, hash| current.get(path) == Some(hash));
+        let changed = self.viewed_files.len() != before;
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     pub fn approve(&mut self, diff_hash: String) -> Result<Option<String>> {
@@ -205,6 +235,7 @@ impl Store {
         self.round = 0;
         self.session_id = None;
         self.approved_diff_hash = None;
+        self.viewed_files.clear();
         self.head = current;
         self.save()
     }
@@ -268,6 +299,7 @@ impl Store {
             next_session_id: self.next_session_id,
             session_id: self.session_id.clone(),
             approved_diff_hash: self.approved_diff_hash.clone(),
+            viewed_files: self.viewed_files.clone(),
             comments: self.comments.clone(),
         };
         fs::write(&self.path, serde_json::to_string_pretty(&file)?)?;
@@ -392,6 +424,34 @@ mod tests {
     }
 
     #[test]
+    fn viewed_files_persist_and_changed_hashes_are_removed() {
+        let (_dir, mut store) = store();
+        store.set_viewed("a".into(), "hash-a".into()).unwrap();
+        store.set_viewed("b".into(), "hash-b".into()).unwrap();
+
+        let mut reloaded = Store::load_from(store.path.clone());
+        assert_eq!(
+            reloaded.viewed_files().get("a").map(String::as_str),
+            Some("hash-a")
+        );
+
+        let current = HashMap::from([
+            ("a".to_string(), "changed".to_string()),
+            ("b".to_string(), "hash-b".to_string()),
+        ]);
+        assert!(reloaded.sync_viewed(&current).unwrap());
+        assert!(!reloaded.viewed_files().contains_key("a"));
+        assert!(reloaded.viewed_files().contains_key("b"));
+
+        reloaded.clear_viewed("b").unwrap();
+        assert!(
+            Store::load_from(reloaded.path.clone())
+                .viewed_files()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn legacy_state_gets_defaults_without_losing_review_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
@@ -425,6 +485,7 @@ mod tests {
         assert_eq!(store.generation(), 0);
         assert_eq!(store.session_id(), None);
         assert_eq!(store.approved_diff_hash(), None);
+        assert!(store.viewed_files().is_empty());
     }
 
     #[test]
@@ -443,6 +504,7 @@ mod tests {
         let (_dir, mut store) = store();
         store.adopt_head(Some("abc".into())).unwrap();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
+        store.set_viewed("a".into(), "hash-a".into()).unwrap();
         store.begin_round().unwrap();
         store.next_generation().unwrap();
 
@@ -460,6 +522,7 @@ mod tests {
         assert_eq!(store.round, 0);
         assert_eq!(store.session_id(), None);
         assert_eq!(store.approved_diff_hash(), None);
+        assert!(store.viewed_files().is_empty());
         assert_eq!(store.generation(), 1);
 
         // 再読込しても消えたまま

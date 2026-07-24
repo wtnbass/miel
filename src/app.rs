@@ -107,8 +107,8 @@ pub struct App {
     drag_origin: Option<usize>,
     pub highlights: HashMap<usize, FileHighlight>,
     highlighter: Highlighter,
-    // path -> 折り畳んだ時点の差分 hash。内容が変わったファイルは reload で展開する。
-    collapsed_files: HashMap<String, String>,
+    // path -> viewed にした時点の All file diff hash。
+    viewed_files: HashMap<String, String>,
     pending_g: bool,
 }
 
@@ -152,7 +152,7 @@ impl App {
             drag_origin: None,
             highlights: HashMap::new(),
             highlighter: Highlighter::new(),
-            collapsed_files: HashMap::new(),
+            viewed_files: HashMap::new(),
             pending_g: false,
         };
         app.sync_session();
@@ -264,8 +264,7 @@ impl App {
             KeyCode::Char('J') => self.jump(1, Row::is_hunk_start),
             KeyCode::Char('K') => self.jump(-1, Row::is_hunk_start),
             KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
-            KeyCode::Char('z') => self.toggle_file_collapsed(),
-            KeyCode::Char('Z') => self.expand_all_files(),
+            KeyCode::Char('z') => self.toggle_file_viewed(),
             KeyCode::Tab => self.cycle_diff_view(),
             KeyCode::Char('v') => self.toggle_select(),
             KeyCode::Char('c') | KeyCode::Enter => self.open_comment_input(),
@@ -383,6 +382,15 @@ impl App {
         let Some(target) = self.screen_to_row(screen_row) else {
             return;
         };
+        // file header は行全体を viewed の専用操作にする。
+        if matches!(self.rows.get(target), Some(Row::File(_))) {
+            self.cursor = target;
+            self.select_anchor = None;
+            self.drag_origin = None;
+            self.last_click = None;
+            self.toggle_file_viewed();
+            return;
+        }
         // 選択範囲の内側へのクリックは選択を保持する。これがないと
         // ドラッグ選択 → ダブルクリックの 1 打目で選択が消えてしまう
         let inside_selection = self
@@ -665,22 +673,34 @@ impl App {
         }
     }
 
-    fn toggle_file_collapsed(&mut self) {
+    fn toggle_file_viewed(&mut self) {
         let Some(row) = self.rows.get(self.cursor) else {
             return;
         };
         let file = row.file_index();
         let path = self.files[file].path.clone();
-        if self.collapsed_files.remove(&path).is_none() {
-            let hash = match git::diff_hash(&self.repo, std::slice::from_ref(&self.files[file])) {
+        let result = if self.store.viewed_files().contains_key(&path) {
+            self.store.clear_viewed(&path)
+        } else {
+            let Some(all_file) = self.all_files.iter().find(|file| file.path == path) else {
+                self.status_message =
+                    Some("viewed state failed: file not found in all changes".into());
+                return;
+            };
+            let hash = match git::diff_hash(&self.repo, std::slice::from_ref(all_file)) {
                 Ok(hash) => hash,
                 Err(err) => {
-                    self.status_message = Some(format!("collapse failed: {err}"));
+                    self.status_message = Some(format!("viewed state failed: {err}"));
                     return;
                 }
             };
-            self.collapsed_files.insert(path, hash);
+            self.store.set_viewed(path, hash)
+        };
+        if let Err(err) = result {
+            self.status_message = Some(format!("state save failed: {err}"));
+            return;
         }
+        self.viewed_files = self.store.viewed_files().clone();
         self.select_anchor = None;
         self.refresh_rows();
         if let Some(header) = self
@@ -690,14 +710,6 @@ impl App {
         {
             self.cursor = header;
         }
-    }
-
-    fn expand_all_files(&mut self) {
-        if self.collapsed_files.is_empty() {
-            return;
-        }
-        self.collapsed_files.clear();
-        self.refresh_rows();
     }
 
     fn cycle_diff_view(&mut self) {
@@ -714,18 +726,17 @@ impl App {
         match result {
             Ok((all_files, display_files)) => {
                 self.diff_view = next;
-                self.collapsed_files.clear();
                 self.select_anchor = None;
                 self.set_all_files_with_display(all_files, display_files);
             }
-            Err(err) => self.status_message = Some(format!("filter failed: {err}")),
+            Err(err) => self.status_message = Some(format!("mode switch failed: {err}")),
         }
     }
 
-    pub fn is_file_collapsed(&self, file: usize) -> bool {
+    pub fn is_file_viewed(&self, file: usize) -> bool {
         self.files
             .get(file)
-            .is_some_and(|file| self.collapsed_files.contains_key(&file.path))
+            .is_some_and(|file| self.viewed_files.contains_key(&file.path))
     }
 
     fn any_unresolved_comments(&self) -> bool {
@@ -827,21 +838,27 @@ impl App {
             Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
         }
         self.all_files = all_files;
+        let current_hashes: anyhow::Result<HashMap<String, String>> = self
+            .all_files
+            .iter()
+            .map(|file| {
+                Ok((
+                    file.path.clone(),
+                    git::diff_hash(&self.repo, std::slice::from_ref(file))?,
+                ))
+            })
+            .collect();
+        if let Err(err) =
+            current_hashes.and_then(|hashes| self.store.sync_viewed(&hashes).map(|_| ()))
+        {
+            self.status_message = Some(format!("state save failed: {err}"));
+        }
+        self.viewed_files = self.store.viewed_files().clone();
         self.mark_outdated_comments();
         self.set_display_files(display_files);
     }
 
     fn set_display_files(&mut self, files: Vec<FileDiff>) {
-        let current_hashes: HashMap<String, String> = files
-            .iter()
-            .filter_map(|file| {
-                git::diff_hash(&self.repo, std::slice::from_ref(file))
-                    .ok()
-                    .map(|hash| (file.path.clone(), hash))
-            })
-            .collect();
-        self.collapsed_files
-            .retain(|path, hash| current_hashes.get(path) == Some(hash));
         self.files = files;
         self.scroll_horizontal(0);
         self.highlights.clear();
@@ -1011,7 +1028,7 @@ impl App {
             &self.files,
             &self.store.comments,
             hidden,
-            &self.collapsed_files,
+            &self.viewed_files,
             &self.comment_lines,
         );
         self.cursor = current
@@ -1082,13 +1099,13 @@ fn build_rows(
     files: &[FileDiff],
     comments: &[Comment],
     hidden: Option<u64>,
-    collapsed_files: &HashMap<String, String>,
+    viewed_files: &HashMap<String, String>,
     comment_lines: &[Vec<String>],
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for (f, file) in files.iter().enumerate() {
         rows.push(Row::File(f));
-        if collapsed_files.contains_key(&file.path) {
+        if viewed_files.contains_key(&file.path) {
             continue;
         }
 
@@ -1470,30 +1487,47 @@ mod tests {
     }
 
     #[test]
-    fn file_can_be_collapsed_and_expanded() {
+    fn file_can_be_marked_viewed_and_unviewed() {
         let (_dir, mut app) = app();
         let expanded_rows = app.rows.len();
 
-        app.toggle_file_collapsed();
-        assert!(app.is_file_collapsed(0));
+        app.toggle_file_viewed();
+        assert!(app.is_file_viewed(0));
         assert!(matches!(app.rows[app.cursor], Row::File(0)));
         assert!(app.rows.len() < expanded_rows);
 
-        app.toggle_file_collapsed();
-        assert!(!app.is_file_collapsed(0));
+        app.toggle_file_viewed();
+        assert!(!app.is_file_viewed(0));
         assert_eq!(app.rows.len(), expanded_rows);
     }
 
     #[test]
-    fn reload_keeps_unchanged_file_collapsed_and_expands_changed_file() {
+    fn reload_keeps_unchanged_file_viewed_and_resets_changed_file() {
         let (dir, _state, mut app) = committed_app();
-        app.toggle_file_collapsed();
+        app.toggle_file_viewed();
         app.reload();
-        assert!(app.is_file_collapsed(0));
+        assert!(app.is_file_viewed(0));
 
         std::fs::write(dir.path().join("a"), "three\n").unwrap();
         app.reload();
-        assert!(!app.is_file_collapsed(0));
+        assert!(!app.is_file_viewed(0));
+    }
+
+    #[test]
+    fn viewed_file_is_restored_after_restart() {
+        let (dir, state, mut app) = committed_app();
+        app.toggle_file_viewed();
+        assert!(app.is_file_viewed(0));
+        drop(app);
+
+        let repo = Repository::open(dir.path()).unwrap();
+        let files = git::collect_diff(&repo).unwrap();
+        let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
+        let store = Store::load(&runtime).unwrap();
+        let app = App::new(false, repo, runtime, files, store);
+
+        assert!(app.is_file_viewed(0));
+        assert_eq!(app.rows.len(), 1);
     }
 
     #[test]
@@ -1513,8 +1547,10 @@ mod tests {
                 .any(|line| line.origin == '-' && line.content == "one")
         );
 
+        app.toggle_file_viewed();
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.diff_view, DiffView::Unstaged);
+        assert!(app.is_file_viewed(0));
         assert_eq!(app.status_message, None);
         assert!(
             app.files[0].hunks[0]
@@ -2225,6 +2261,39 @@ mod tests {
         let before = app.cursor;
         app.handle_mouse(mouse(MouseEventKind::ScrollDown));
         assert_eq!(app.cursor, before);
+    }
+
+    #[test]
+    fn clicking_anywhere_on_file_header_toggles_viewed() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        let click = |app: &mut App, column, row| {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+
+        click(&mut app, 1, 0);
+        assert!(app.is_file_viewed(0));
+        assert!(app.input.is_none());
+
+        click(&mut app, 40, 0);
+        assert!(!app.is_file_viewed(0));
+
+        // file name より右側の余白も header の当たり判定に含む。
+        click(&mut app, 5, 0);
+        assert!(app.is_file_viewed(0));
+        click(&mut app, 90, 0);
+        assert!(!app.is_file_viewed(0));
+
+        // 画面上端へ固定された sticky header でも同じ操作ができる。
+        app.scroll = 1;
+        app.last_sticky = true;
+        click(&mut app, 70, 0);
+        assert!(app.is_file_viewed(0));
     }
 
     #[test]

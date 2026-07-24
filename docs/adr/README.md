@@ -16,6 +16,7 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0009: index 操作を除き、ファイルを折り畳めるようにする](0009-remove-index-controls-and-add-file-folding.md)
 - [ADR 0010: ステータスメッセージの寿命を状態と入力で決める](0010-clear-status-messages-on-next-input.md)
 - [ADR 0011: index 状態で diff の表示を切り替える](0011-filter-diff-display-by-index-state.md)
+- [ADR 0012: file diff hash で viewed 状態を永続化する](0012-persist-viewed-files-by-diff-hash.md)
 
 ## 状態
 

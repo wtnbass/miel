@@ -8,13 +8,13 @@ diff の規模が大きいとき、変更ファイルを一覧から選んで直
 GitHub の PR 画面の「Files changed」サイドバーのように、変更されたファイルだけをリストアップする。
 
 現状は `Ctrl+j` / `Ctrl+k` でファイル単位に前後移動できるが、順番にしか辿れない。
-fold (`z` / `Z`) は個々のファイルの表示/非表示を切り替えるだけで、ファイルを横断して探す手段にはならない。
+viewed (`z`) は個々のファイルの確認状態と折り畳みを切り替えるだけで、ファイルを横断して探す手段にはならない。
 ファイル数が多いリポジトリで大きな diff をレビューするとき、目的のファイルを探すのに時間がかかる。
 
 ## 構想
 
 - diff 対象ファイル (`FileDiff`, `src/git.rs`) の一覧をパネルとして表示し、選択したファイルへ直接ジャンプする。
-- 一覧には path、status (added/modified/deleted/renamed など `FileStatus`)、fold 状態、コメントの有無などを表示できると探しやすい。
+- 一覧には path、status (added/modified/deleted/renamed など `FileStatus`)、viewed 状態、コメントの有無などを表示できると探しやすい。
 - 表示方法の選択肢:
   - 常時表示するサイドパネル (画面を左右に分割する)
   - 必要なときだけ開く overlay (現状の help (`?`) や確認 dialog に近い形)
@@ -35,4 +35,4 @@ fold (`z` / `Z`) は個々のファイルの表示/非表示を切り替える�
 ## 関連
 
 - [browse-mode.md](browse-mode.md)
-- [ADR 0009](../adr/0009-remove-index-controls-and-add-file-folding.md) (fold は既存の近い機能)
+- [ADR 0012](../adr/0012-persist-viewed-files-by-diff-hash.md) (viewed は既存の近い機能)

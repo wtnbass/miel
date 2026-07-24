@@ -334,7 +334,7 @@ fn scroll_spans(spans: Vec<Span<'static>>, mut offset: usize) -> Vec<Span<'stati
 
 fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
     let file: &FileDiff = &app.files[file_index];
-    let collapsed = app.is_file_collapsed(file_index);
+    let viewed = app.is_file_viewed(file_index);
     let (label, styled_path) = match file.status {
         FileStatus::Added => ("A", file.path.clone().green()),
         FileStatus::Untracked => ("A", format!("{} (untracked)", file.path).green()),
@@ -350,7 +350,7 @@ fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
         ),
         FileStatus::Modified => ("M", file.path.clone().yellow()),
     };
-    let disclosure = if collapsed { "▸" } else { "▾" };
+    let disclosure = if viewed { "▸" } else { "▾" };
     let mut spans = vec![
         Span::from(format!(" {disclosure} {label} ")).bold(),
         styled_path.bold(),
@@ -358,7 +358,7 @@ fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
     if file.is_binary {
         spans.push(" (binary)".dim());
     }
-    if collapsed {
+    if viewed {
         let unresolved = app
             .store
             .comments
@@ -367,7 +367,7 @@ fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
                 comment.path == file.path && comment.status != CommentStatus::Resolved
             })
             .count();
-        spans.push("  collapsed".dim());
+        spans.push("  viewed".dim());
         if unresolved > 0 {
             spans.push(format!(" · {unresolved} unresolved").yellow());
         }
@@ -421,7 +421,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
     } else {
         Line::from(
-            " Tab mode · z fold · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
+            " Tab mode · z viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
         )
         .dim()
     };
@@ -467,8 +467,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::default(),
         Line::from("Review").cyan().bold(),
         help_entry("Tab", "switch diff mode: all / unstaged / staged"),
-        help_entry("z", "fold or unfold current file"),
-        help_entry("Z", "expand all files"),
+        help_entry("z", "mark current file viewed or unviewed"),
         help_entry("v", "start line selection"),
         help_entry("c / Enter", "comment or edit comment"),
         help_entry("C", "file-level comment"),

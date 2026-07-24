@@ -138,9 +138,10 @@ UI 文言は英語とし、キーバインドは vim 風の固定とする。
 表示モードはセッション内の表示状態であり、Approve とコメントの outdated 判定は常に `All` を対象とする。
 
 `h` と `l` は行番号の gutter を固定したまま、diff 本文を一列ずつ左右へスクロールする。
-ファイルはヘッダを残して折り畳める。
-折り畳みは TUI セッション内の表示状態であり、ファイル単位の承認状態ではない。
-リロードでは内容が同じファイルの折り畳みを維持し、内容が変わったファイルを展開する。
+`z` はファイルを viewed または unviewed にする。
+viewed file はヘッダを残して本文とコメントを折り畳み、repository state に `path -> All file diff hash` として保存する。
+リロード、表示モード切り替え、TUI の再起動では hash が同じ file の viewed 状態を維持し、内容、status、path が変わった file は unviewed に戻す。
+viewed は確認範囲を示す表示状態であり、ファイル単位の Approve ではない。
 
 コメント入力は TUI 内にインラインで展開する。
 確定は `Enter`、改行は常に `Ctrl+j`、キャンセルは `Esc` とする。
@@ -151,6 +152,7 @@ kitty keyboard protocol を検出できた端末経路では `Ctrl+Enter` も改
 入力中は端末の実カーソルを入力位置へ置き、IME の preedit 表示を支える。
 
 マウスはスクロール、行選択、範囲選択、コメント開始の補助入力として扱う。
+file header は行全体をクリック領域とし、その file の viewed 状態を切り替える。
 入力中と確認 dialog の表示中はマウス操作を無視する。
 
 ステータスラインの操作結果は、次のキー入力、クリック、ドラッグ、またはマウススクロールで消す。
@@ -162,7 +164,7 @@ filesystem watcher の access event は非破壊の読み取りを表すため�
 表示モードの切り替えでは操作結果メッセージを表示しない。
 メッセージを時間で自動消去しない。
 
-関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md) を参照する。
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md) を参照する。
 
 ## project skill
 

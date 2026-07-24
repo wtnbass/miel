@@ -17,7 +17,7 @@ agent edits the working tree (no commits)
   ↓
 miel shows all uncommitted changes (HEAD vs working tree + untracked)
   ↓
-reviewed files → fold (z)
+reviewed files → mark viewed (z)
 problem spots → comment (c) → submit (S)
   ↓
 agent runs `miel wait` and receives the next review (or `miel review` to print the latest)
@@ -98,7 +98,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `Space` | page down |
 | `h` / `l`, `←` / `→` | scroll diff text left / right |
 | `Tab` | switch diff mode through all / unstaged / staged |
-| `z` / `Z` | fold current file / expand all files |
+| `z` | mark current file viewed or unviewed |
 | `gg` / `G` | top / bottom |
 | `v` | start line selection |
 | `c` / `Enter` | comment on line / selection (on a comment: edit) |
@@ -115,7 +115,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 In comment input: `Enter` saves; `Ctrl+j` inserts a newline; `Ctrl+h` or `Backspace` deletes the previous character; and `Esc` cancels.
 `Ctrl+Enter` also inserts a newline when the terminal path supports the kitty keyboard protocol; otherwise it is indistinguishable from `Enter`.
 
-Mouse: wheel to scroll, click to move the cursor, drag to select lines, double-click to start a comment.
+Mouse: wheel to scroll, click to move the cursor, click anywhere on a file header to toggle viewed, drag to select lines, double-click to start a comment.
 
 ## Files
 
@@ -123,7 +123,7 @@ miel keeps each canonical repository path in a distinct directory under `$XDG_ST
 
 ```
 <repository-name>-<path-hash>/
-  state.json          # comments, round, session, generation, HEAD, and approval hash
+  state.json          # comments, viewed files, round, session, generation, HEAD, and approval hash
   review.md           # latest submitted review, exposed by `miel review`
   review.1.md, …      # older rounds (higher number = older)
   event.md            # latest review, approved, or cancelled event payload
