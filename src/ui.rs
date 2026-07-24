@@ -21,6 +21,16 @@ const FILE_HEADER_BG: Color = Color::Rgb(40, 46, 58);
 const CURRENT_FILE_BG: Color = Color::Rgb(32, 38, 48);
 const SIDEBAR_WIDTH: u16 = 32;
 
+// file_header と tree_line で同じ status 表示にするための単一の対応表
+fn status_label_color(status: FileStatus) -> (&'static str, Color) {
+    match status {
+        FileStatus::Added | FileStatus::Untracked => ("A", Color::Green),
+        FileStatus::Modified => ("M", Color::Yellow),
+        FileStatus::Deleted => ("D", Color::Red),
+        FileStatus::Renamed => ("R", Color::Magenta),
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main_area, status_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
@@ -67,11 +77,12 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         .border_style(border_style);
     let inner = block.inner(area);
     app.tree_viewport_height = inner.height as usize;
-    app.sync_tree_to_current_file();
     app.file_tree
         .ensure_cursor_visible(app.tree_viewport_height);
 
-    let current = app.current_file_path().map(str::to_string);
+    // path 文字列ではなく file_index で比較する。同じ leaf path を持つ
+    // ディレクトリが存在しても、実ファイルの行だけを current として扱える
+    let current_file = app.rows.get(app.cursor).map(Row::file_index);
     let cursor = app.file_tree.cursor;
     let scroll = app.file_tree.scroll;
     let nodes: Vec<Node> = app
@@ -85,12 +96,14 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(row, node)| {
+            let current =
+                matches!(node.kind, NodeKind::File { file_index } if Some(file_index) == current_file);
             tree_line(
                 app,
                 node,
                 inner.width as usize,
                 app.focus == Pane::Tree && scroll + row == cursor,
-                current.as_deref() == Some(node.path.as_str()),
+                current,
             )
         })
         .collect::<Vec<_>>();
@@ -118,13 +131,7 @@ fn tree_line(app: &App, node: &Node, width: usize, selected: bool, current: bool
             let Some(file) = app.files.get(file_index) else {
                 return Line::default();
             };
-            let (status, color) = match file.status {
-                FileStatus::Added => ("A", Color::Green),
-                FileStatus::Modified => ("M", Color::Yellow),
-                FileStatus::Deleted => ("D", Color::Red),
-                FileStatus::Renamed => ("R", Color::Cyan),
-                FileStatus::Untracked => ("?", Color::Green),
-            };
+            let (status, color) = status_label_color(file.status);
             let mut badges = String::new();
             if app.is_file_viewed(file_index) {
                 badges.push_str(" ✓");
@@ -474,21 +481,17 @@ fn scroll_spans(spans: Vec<Span<'static>>, mut offset: usize) -> Vec<Span<'stati
 fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
     let file: &FileDiff = &app.files[file_index];
     let viewed = app.is_file_viewed(file_index);
-    let (label, styled_path) = match file.status {
-        FileStatus::Added => ("A", file.path.clone().green()),
-        FileStatus::Untracked => ("A", format!("{} (untracked)", file.path).green()),
-        FileStatus::Deleted => ("D", file.path.clone().red()),
-        FileStatus::Renamed => (
-            "R",
-            format!(
-                "{} → {}",
-                file.old_path.as_deref().unwrap_or_default(),
-                file.path
-            )
-            .magenta(),
+    let (label, color) = status_label_color(file.status);
+    let path_text = match file.status {
+        FileStatus::Untracked => format!("{} (untracked)", file.path),
+        FileStatus::Renamed => format!(
+            "{} → {}",
+            file.old_path.as_deref().unwrap_or_default(),
+            file.path
         ),
-        FileStatus::Modified => ("M", file.path.clone().yellow()),
+        _ => file.path.clone(),
     };
+    let styled_path = Span::from(path_text).fg(color);
     let disclosure = if viewed { "▸" } else { "▾" };
     let mut spans = vec![
         Span::from(format!(" {disclosure} {label} ")).bold(),
@@ -554,13 +557,13 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
             newline_key_hint(app.kitty_protocol)
         ))
         .dim()
+    } else if app.focus == Pane::Tree {
+        Line::from(" j/k move · h/l collapse/open · Enter select · Ctrl+w l diff · Ctrl+b hide ")
+            .dim()
     } else if app.select_anchor.is_some() {
         Line::from(" j/k extend · c comment · Esc cancel ").dim()
     } else if app.on_comment_header() {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
-    } else if app.focus == Pane::Tree {
-        Line::from(" j/k move · h/l collapse/open · Enter select · Ctrl+w l diff · Ctrl+b hide ")
-            .dim()
     } else {
         Line::from(
             " Ctrl+b files · Tab mode · z viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
@@ -907,6 +910,36 @@ mod tests {
 
         assert_eq!(line.style.bg, Some(CURRENT_FILE_BG));
         assert!(line.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn status_line_shows_tree_hints_even_when_diff_cursor_is_on_a_comment_header() {
+        let (_dir, mut app) = rendering_app(Some("review this"));
+        app.cursor = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::CommentHeader { .. }))
+            .unwrap();
+        assert!(app.on_comment_header());
+        app.focus = Pane::Tree;
+
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let lines = buffer_lines(&terminal);
+        assert!(lines.iter().any(|line| line.contains("j/k move")));
+        assert!(!lines.iter().any(|line| line.contains("Enter edit")));
+    }
+
+    // Untracked は Added と同じ "A" 表示に畳む、という仕様の固定。
+    // (両ペインの一致自体は status_label_color の共有で構造的に保証される)
+    #[test]
+    fn untracked_shares_added_status_label_and_color() {
+        assert_eq!(
+            status_label_color(FileStatus::Untracked),
+            status_label_color(FileStatus::Added)
+        );
     }
 
     #[test]

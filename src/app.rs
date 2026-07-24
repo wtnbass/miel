@@ -16,7 +16,7 @@ use crate::review::{self, Entry};
 use crate::runtime::Runtime;
 use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     File(usize),
     Hunk(usize, usize),
@@ -59,6 +59,28 @@ impl Row {
             | Row::Line(f, _, _)
             | Row::CommentHeader { file: f, .. }
             | Row::CommentBody { file: f, .. } => *f,
+        }
+    }
+
+    // file だけを差し替えたコピーを返す。reload 後の行単位カーソル復元に使う
+    // (同じファイルの diff 内容が変わっていなければ、この Row がそのまま rows 内に残る)
+    fn with_file_index(self, file: usize) -> Row {
+        match self {
+            Row::File(_) => Row::File(file),
+            Row::Hunk(_, h) => Row::Hunk(file, h),
+            Row::Line(_, h, l) => Row::Line(file, h, l),
+            Row::CommentHeader {
+                comment, matched, ..
+            } => Row::CommentHeader {
+                file,
+                comment,
+                matched,
+            },
+            Row::CommentBody { comment, line, .. } => Row::CommentBody {
+                file,
+                comment,
+                line,
+            },
         }
     }
 }
@@ -223,7 +245,15 @@ impl App {
         }
     }
 
+    // diff カーソルが変わりうる入力処理のあとに、tree の選択位置を追従させる。
+    // (描画に紛れ込ませると headless な利用で不変条件が壊れるため、ここで維持する)
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let previous_file = self.current_file_path().map(str::to_string);
+        self.handle_key_inner(key);
+        self.sync_tree_to_current_file(previous_file.as_deref());
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
@@ -354,7 +384,7 @@ impl App {
                     self.open_tree_file(file);
                 }
             }
-            KeyCode::Enter if key.modifiers.is_empty() => {
+            KeyCode::Enter => {
                 if let Some(file) = self.file_tree.selected_file() {
                     self.open_tree_file(file);
                 } else {
@@ -377,11 +407,10 @@ impl App {
         }
     }
 
+    // tree カーソルは diff にフォーカスがある間ずっと sync_tree_to_current_file で
+    // 追従しているため、ここでは pane を切り替えるだけでよい。
     fn focus_tree(&mut self) {
         self.focus = Pane::Tree;
-        if let Some(path) = self.current_file_path().map(str::to_string) {
-            self.file_tree.focus_path(&path);
-        }
     }
 
     fn open_tree_file(&mut self, file: usize) {
@@ -461,12 +490,22 @@ impl App {
         }
     }
 
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let previous_file = self.current_file_path().map(str::to_string);
+        self.handle_mouse_inner(mouse);
+        self.sync_tree_to_current_file(previous_file.as_deref());
+    }
+
     // ホイール = カーソル移動 (スクロールはカーソル追従で追いつく)、左クリック = 行選択。
     // 入力・確認中は入力欄の位置がカーソル行に紐付いているため無視する
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+    fn handle_mouse_inner(&mut self, mouse: MouseEvent) {
         if self.input.is_some() || self.confirm.is_some() {
             return;
         }
+        // g-g、Ctrl+w-h/l の 2 キーチョードはキーボード入力の連続を前提にしており、
+        // マウス操作を挟んだら待機状態を持ち越さない
+        self.pending_g = false;
+        self.pending_window = false;
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             self.status_message = None;
         }
@@ -500,18 +539,30 @@ impl App {
             }
             return;
         }
-        self.focus = Pane::Diff;
+        // 純粋なホバー (Moved) はフォーカスを奪わない。実際の操作があったときだけ Diff へ移す
         match mouse.kind {
-            MouseEventKind::ScrollDown => self.page_move(3),
-            MouseEventKind::ScrollUp => self.page_move(-3),
-            MouseEventKind::Down(MouseButton::Left) => self.mouse_down(mouse.row),
-            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(mouse.row),
+            MouseEventKind::ScrollDown => {
+                self.focus = Pane::Diff;
+                self.page_move(3);
+            }
+            MouseEventKind::ScrollUp => {
+                self.focus = Pane::Diff;
+                self.page_move(-3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.focus = Pane::Diff;
+                self.mouse_down(mouse.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.focus = Pane::Diff;
+                self.mouse_drag(mouse.row);
+            }
             _ => {}
         }
     }
 
     fn tree_mouse_down(&mut self, screen_column: u16, screen_row: u16) {
-        // The bordered sidebar has one row above and below its content.
+        // ボーダー付き sidebar はコンテンツの上下に 1 行ずつ枠がある
         if screen_column == 0
             || screen_column >= self.sidebar_width.saturating_sub(1)
             || screen_row == 0
@@ -982,12 +1033,20 @@ impl App {
             .count()
     }
 
-    pub fn sync_tree_to_current_file(&mut self) {
-        if self.focus == Pane::Diff
-            && let Some(path) = self.current_file_path().map(str::to_string)
-        {
-            self.file_tree.focus_path(&path);
+    // diff カーソルが指すファイルが変わったときだけ tree の選択を追従させる。
+    // 変わっていなければ、tree 側で独立に行った移動 (Ctrl+w h/l の往復など) を保持する
+    fn sync_tree_to_current_file(&mut self, previous_file: Option<&str>) {
+        if self.focus != Pane::Diff {
+            return;
         }
+        let Some(path) = self.current_file_path() else {
+            return;
+        };
+        if previous_file == Some(path) {
+            return;
+        }
+        let path = path.to_string();
+        self.file_tree.focus_file_path(&path);
     }
 
     pub fn selection_range(&self) -> Option<(usize, usize)> {
@@ -1035,7 +1094,11 @@ impl App {
 
     fn set_display_files(&mut self, mut files: Vec<FileDiff>) {
         let current_path = self.current_file_path().map(str::to_string);
-        let tree_path = self.file_tree.selected().map(|node| node.path.clone());
+        let current_row = self.rows.get(self.cursor).copied();
+        let tree_selection = self
+            .file_tree
+            .selected()
+            .map(|node| (node.path.clone(), std::mem::discriminant(&node.kind)));
         files.sort_by(|left, right| compare_paths(&left.path, &right.path));
         self.files = files;
         self.scroll_horizontal(0);
@@ -1043,12 +1106,20 @@ impl App {
         self.refresh_rows();
         if let Some(path) = current_path.as_deref()
             && let Some(file) = self.files.iter().position(|file| file.path == path)
-            && let Some(header) = self
-                .rows
-                .iter()
-                .position(|row| matches!(row, Row::File(index) if *index == file))
         {
-            self.cursor = header;
+            // 対象ファイルの diff 内容が変わっていなければ同じ行へ戻す。
+            // hunk/line がずれて一致しなくなっていたらファイルヘッダへフォールバックする
+            let position = current_row
+                .map(|row| row.with_file_index(file))
+                .and_then(|row| self.rows.iter().position(|r| *r == row))
+                .or_else(|| {
+                    self.rows
+                        .iter()
+                        .position(|row| matches!(row, Row::File(index) if *index == file))
+                });
+            if let Some(position) = position {
+                self.cursor = position;
+            }
         }
         self.file_tree.rebuild(
             self.files
@@ -1056,15 +1127,17 @@ impl App {
                 .enumerate()
                 .map(|(index, file)| (file.path.clone(), index)),
         );
-        let tree_path_retained = tree_path.as_deref().is_some_and(|path| {
+        // 同じ leaf path を持つファイルとディレクトリを混同しないよう、kind も含めて
+        // 保持判定する。File の file_index は rebuild で変動するため discriminant で比較する
+        let tree_selection_retained = tree_selection.is_some_and(|(path, kind)| {
             self.file_tree
                 .selected()
-                .is_some_and(|node| node.path == path)
+                .is_some_and(|node| node.path == path && std::mem::discriminant(&node.kind) == kind)
         });
-        if (self.focus == Pane::Diff || !tree_path_retained)
+        if (self.focus == Pane::Diff || !tree_selection_retained)
             && let Some(path) = self.current_file_path().map(str::to_string)
         {
-            self.file_tree.focus_path(&path);
+            self.file_tree.focus_file_path(&path);
         }
     }
 
@@ -1604,6 +1677,23 @@ mod tests {
         (dir, state, app)
     }
 
+    // "a" だけが変更されており、"b" は無変更 (reload で無関係な変更を混ぜるためのベース)
+    fn committed_app_with_second_file() -> (tempfile::TempDir, tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "one\n").unwrap();
+        commit_file(&repo, "a", "add a");
+        std::fs::write(dir.path().join("b"), "one\n").unwrap();
+        commit_file(&repo, "b", "add b");
+        std::fs::write(dir.path().join("a"), "two\n").unwrap();
+        let files = git::collect_diff(&repo).unwrap();
+        let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
+        let store = Store::load(&runtime).unwrap();
+        let app = App::new(false, repo, runtime, files, store);
+        (dir, state, app)
+    }
+
     // rows: [File, Hunk, L0, L1, Hunk, L0, File(binary)]
     fn app() -> (tempfile::TempDir, App) {
         app_with(vec![
@@ -1720,6 +1810,19 @@ mod tests {
     }
 
     #[test]
+    fn tree_enter_opens_file_even_with_modifiers() {
+        let (_dir, mut app) = app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Pane::Tree);
+
+        // kitty keyboard protocol 環境では Ctrl+Enter / Alt+Enter が確定キーになりうる。
+        // メインの Enter アームに modifier ガードがない以上、tree 側も同じに合わせる
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Pane::Diff);
+        assert_eq!(app.current_file_path(), Some("a"));
+    }
+
+    #[test]
     fn diff_files_follow_tree_directory_first_order() {
         let (_dir, app) = app_with(vec![
             file("README.md", Vec::new()),
@@ -1759,6 +1862,26 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_w_h_keeps_tree_cursor_moved_while_tree_was_focused() {
+        let (_dir, mut app) = app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.file_tree.selected().unwrap().path, "a");
+
+        // ファイルは開かず、tree 上だけカーソルを進める
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.file_tree.selected().unwrap().path, "b");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Pane::Diff);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Pane::Tree);
+        assert_eq!(app.file_tree.selected().unwrap().path, "b");
+    }
+
+    #[test]
     fn file_can_be_marked_viewed_and_unviewed() {
         let (_dir, mut app) = app();
         let expanded_rows = app.rows.len();
@@ -1783,6 +1906,31 @@ mod tests {
         std::fs::write(dir.path().join("a"), "three\n").unwrap();
         app.reload();
         assert!(!app.is_file_viewed(0));
+    }
+
+    #[test]
+    fn reload_of_unrelated_file_keeps_cursor_on_the_same_diff_line() {
+        let (dir, _state, mut app) = committed_app_with_second_file();
+        app.move_cursor(1);
+        let before = app.rows[app.cursor];
+        assert!(matches!(before, Row::Line(..)));
+
+        std::fs::write(dir.path().join("b"), "two\n").unwrap();
+        app.reload();
+
+        assert_eq!(app.rows[app.cursor], before);
+    }
+
+    #[test]
+    fn cycle_diff_view_keeps_cursor_on_the_same_diff_line() {
+        let (_dir, _state, mut app) = committed_app_with_second_file();
+        app.move_cursor(1);
+        let before = app.rows[app.cursor];
+        assert!(matches!(before, Row::Line(..)));
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert_eq!(app.rows[app.cursor], before);
     }
 
     #[test]
@@ -2533,6 +2681,53 @@ mod tests {
         let before = app.cursor;
         app.handle_mouse(mouse(MouseEventKind::ScrollDown));
         assert_eq!(app.cursor, before);
+    }
+
+    #[test]
+    fn mouse_hover_over_diff_does_not_steal_tree_focus() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Pane::Tree);
+        app.sidebar_width = 32;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 40,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focus, Pane::Tree);
+
+        // クリックなど実際の操作は引き続き Diff へフォーカスを移す
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 40,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focus, Pane::Diff);
+    }
+
+    #[test]
+    fn mouse_event_between_g_g_breaks_the_chord() {
+        let (_dir, mut app) = app();
+        app.viewport_height = 20;
+        app.move_cursor(2);
+        let cursor_before = app.cursor;
+        assert_ne!(cursor_before, 0);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+
+        // マウスイベントを挟んだので gg は完成せず、先頭へジャンプしない
+        assert_eq!(app.cursor, cursor_before);
     }
 
     #[test]

@@ -31,8 +31,8 @@ pub struct FileTree {
     pub scroll: usize,
 }
 
-// Compare leaf paths in the same order as the rendered tree: directories first
-// at every level, then names in lexical order.
+// 描画される tree と同じ順序で leaf path を比較する: 各階層でディレクトリを先に、
+// 続けて名前の辞書順にする。
 pub fn compare_paths(left: &str, right: &str) -> Ordering {
     let left: Vec<&str> = left.split('/').filter(|part| !part.is_empty()).collect();
     let right: Vec<&str> = right.split('/').filter(|part| !part.is_empty()).collect();
@@ -55,7 +55,9 @@ pub fn compare_paths(left: &str, right: &str) -> Ordering {
 
 impl FileTree {
     pub fn rebuild(&mut self, entries: impl IntoIterator<Item = (String, usize)>) {
-        let selected = self.selected().map(|node| node.path.clone());
+        let selected = self
+            .selected()
+            .map(|node| (node.path.clone(), node.kind.clone()));
         let mut root = Directory::default();
         let mut directories = HashSet::new();
 
@@ -82,7 +84,7 @@ impl FileTree {
                 .insert((*name).to_string(), (path, file_index));
         }
 
-        // A directory first appears expanded. Paths already known retain their state.
+        // ディレクトリは初回出現時に展開済みとする。既知の path は状態を保持する
         for path in directories {
             if self.known_directories.insert(path.clone()) {
                 self.expanded.insert(path);
@@ -92,10 +94,16 @@ impl FileTree {
         self.nodes.clear();
         flatten(&root, "", 0, &mut self.nodes);
         self.refresh_visible();
-        if let Some(path) = selected {
-            self.focus_path(&path);
-        } else {
-            self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
+        match selected {
+            Some((path, NodeKind::File { .. })) => {
+                self.focus_file_path(&path);
+            }
+            Some((path, NodeKind::Directory)) => {
+                self.focus_directory_path(&path);
+            }
+            None => {
+                self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
+            }
         }
     }
 
@@ -120,11 +128,22 @@ impl FileTree {
         self.visible.len()
     }
 
-    pub fn focus_path(&mut self, path: &str) -> bool {
+    // current file との同期など、ファイルへの遷移だけに使う。
+    // 同じ leaf path を持つディレクトリと衝突しても必ずファイル側へ届く。
+    pub fn focus_file_path(&mut self, path: &str) -> bool {
+        self.focus_matching(|node| node.path == path && matches!(node.kind, NodeKind::File { .. }))
+    }
+
+    // ディレクトリの開閉・親への移動など、ディレクトリへの遷移だけに使う。
+    pub fn focus_directory_path(&mut self, path: &str) -> bool {
+        self.focus_matching(|node| node.path == path && matches!(node.kind, NodeKind::Directory))
+    }
+
+    fn focus_matching(&mut self, pred: impl Fn(&Node) -> bool) -> bool {
         let Some(cursor) = self
             .visible
             .iter()
-            .position(|index| self.nodes[*index].path == path)
+            .position(|index| pred(&self.nodes[*index]))
         else {
             return false;
         };
@@ -158,7 +177,7 @@ impl FileTree {
             self.expanded.insert(path.clone());
         }
         self.refresh_visible();
-        self.focus_path(&path);
+        self.focus_directory_path(&path);
         true
     }
 
@@ -169,7 +188,7 @@ impl FileTree {
             NodeKind::Directory => {
                 if self.expanded.insert(node.path.clone()) {
                     self.refresh_visible();
-                    self.focus_path(&node.path);
+                    self.focus_directory_path(&node.path);
                 }
                 None
             }
@@ -182,13 +201,13 @@ impl FileTree {
         };
         if matches!(node.kind, NodeKind::Directory) && self.expanded.remove(&node.path) {
             self.refresh_visible();
-            self.focus_path(&node.path);
+            self.focus_directory_path(&node.path);
             return;
         }
         let Some((parent, _)) = node.path.rsplit_once('/') else {
             return;
         };
-        self.focus_path(parent);
+        self.focus_directory_path(parent);
     }
 
     pub fn is_expanded(&self, path: &str) -> bool {
@@ -312,7 +331,7 @@ mod tests {
     fn collapse_hides_descendants_and_h_on_file_moves_to_parent() {
         let mut tree = FileTree::default();
         tree.rebuild([("src/app.rs".into(), 0), ("src/nested/ui.rs".into(), 1)]);
-        tree.focus_path("src/nested/ui.rs");
+        tree.focus_file_path("src/nested/ui.rs");
         tree.collapse_or_parent();
         assert_eq!(tree.selected().unwrap().path, "src/nested");
         tree.collapse_or_parent();
@@ -328,13 +347,28 @@ mod tests {
     fn rebuild_retains_directory_state_and_selected_path() {
         let mut tree = FileTree::default();
         tree.rebuild([("src/app.rs".into(), 0), ("docs/design.md".into(), 1)]);
-        tree.focus_path("src");
+        tree.focus_directory_path("src");
         tree.toggle_directory();
-        tree.focus_path("docs/design.md");
+        tree.focus_file_path("docs/design.md");
 
         tree.rebuild([("src/ui.rs".into(), 0), ("docs/design.md".into(), 1)]);
 
         assert_eq!(tree.selected().unwrap().path, "docs/design.md");
         assert!(!tree.is_expanded("src"));
+    }
+
+    #[test]
+    fn focus_file_path_reaches_file_even_when_a_directory_shares_the_same_leaf_path() {
+        let mut tree = FileTree::default();
+        tree.rebuild([("docs".into(), 0), ("docs/design.md".into(), 1)]);
+
+        assert!(tree.focus_directory_path("docs"));
+        assert_eq!(tree.selected().unwrap().kind, NodeKind::Directory);
+
+        assert!(tree.focus_file_path("docs"));
+        assert_eq!(
+            tree.selected().unwrap().kind,
+            NodeKind::File { file_index: 0 }
+        );
     }
 }
