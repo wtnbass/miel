@@ -7,6 +7,7 @@ mod review;
 mod runtime;
 mod skill;
 mod state;
+mod theme;
 mod ui;
 
 use std::io;

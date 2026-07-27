@@ -4,10 +4,11 @@ use std::path::Path;
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
+use syntect::highlighting::Theme;
 use syntect::parsing::SyntaxSet;
 
 use crate::git::{FileDiff, Hunk};
+use crate::theme;
 
 // これ以上の行数のファイルはハイライトしない(初回描画の引っかかり防止)
 const MAX_LINES: usize = 5000;
@@ -31,7 +32,7 @@ impl Highlighter {
     pub fn new() -> Self {
         Self {
             syntaxes: SyntaxSet::load_defaults_newlines(),
-            theme: ThemeSet::load_defaults().themes["base16-ocean.dark"].clone(),
+            theme: theme::syntax_theme(),
         }
     }
 
@@ -206,6 +207,18 @@ mod tests {
         let (a, b) = diff_range("let x = one;", "let x = two;").unwrap();
         assert_eq!(a, (8, 11));
         assert_eq!(b, (8, 11));
+    }
+
+    #[test]
+    fn default_theme_uses_the_github_dark_palette() {
+        let theme = Highlighter::new().theme;
+        let foreground = theme.settings.foreground.unwrap();
+
+        assert_eq!(
+            (foreground.r, foreground.g, foreground.b),
+            (0xc9, 0xd1, 0xd9)
+        );
+        assert_eq!(theme.name.as_deref(), Some("GitHub Dark"));
     }
 
     #[test]
