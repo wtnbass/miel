@@ -12,11 +12,14 @@ miel は、コーディングエージェントが作った未コミットの変
 コミット済みの範囲を指定してレビューする機能は持たない。
 同じリポジトリで同時に扱うエージェントは一つとする。
 
-関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md)、[ADR 0009](adr/0009-remove-index-controls-and-add-file-folding.md) を参照する。
+関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
 
 ## git 操作と Approve
 
-TUI は git index の状態を表示せず、stage、unstage、commit を行わない。
+TUI は file status の色で git index の状態を表示する。
+`a` はカーソルが属する file の stage 状態を切り替える。
+unstaged と partially staged の file は working tree 全体を stage し、fully staged の file は file 全体を unstage する。
+hunk 単位の部分 stage と commit は行わない。
 レビュー対象は index の状態にかかわらず、HEAD と working tree の全差分とする。
 
 `A` は現在の未コミット差分を Approve する。
@@ -26,7 +29,7 @@ Approve は HEAD と index を変更せず、現在の正規化済み差分の S
 エージェントは review event への対応中に stage と commit を行わない。
 Approve 後に人間から明示的な依頼があった場合は、エージェントが git 操作を実行してよい。
 
-関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md)、[ADR 0009](adr/0009-remove-index-controls-and-add-file-folding.md) を参照する。
+関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
 
 ## レビューのライフサイクル
 
@@ -135,27 +138,30 @@ diff は unified 形式で表示し、syntax highlight と行内差分を強調�
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 
-表示モードは `Tab` で `All`、`Unstaged`、`Staged` の順に切り替える。
-`All` は HEAD と working tree の全差分、`Unstaged` は index と working tree の差分および untracked file、`Staged` は HEAD と index の差分を表示する。
-表示モードはセッション内の表示状態であり、Approve とコメントの outdated 判定は常に `All` を対象とする。
+diff は常に HEAD と working tree の全差分および untracked file を表示する。
 
 `h` と `l` は行番号の gutter を固定したまま、diff 本文を一列ずつ左右へスクロールする。
 `z` はファイルを viewed または unviewed にする。
 viewed file はヘッダを残して本文とコメントを折り畳み、repository state に `path -> All file diff hash` として保存する。
-リロード、表示モード切り替え、TUI の再起動では hash が同じ file の viewed 状態を維持し、内容、status、path が変わった file は unviewed に戻す。
+リロードと TUI の再起動では hash が同じ file の viewed 状態を維持し、内容、status、path が変わった file は unviewed に戻す。
 viewed は確認範囲を示す表示状態であり、ファイル単位の Approve ではない。
+`Z` は fully staged かつ unviewed の全 file を一括で viewed にする。
+partially staged と unstaged の file は対象にせず、stage 操作と viewed 状態は独立させる。
 
 file tree sidebar は初期状態では非表示とし、`Ctrl+b` で表示または非表示にする。
 表示時は tree、非表示時は diff へ focus し、表示中は `Ctrl+w h` と `Ctrl+w l` で pane 間を移動する。
-sidebar は 32 columns の左右分割で、現在の diff mode に含まれる変更 file を directory-first の辞書順で表示する。
+sidebar は 32 columns の左右分割で、変更 file を directory-first の辞書順で表示する。
 diff pane の file も同じ順序で表示する。
 
 tree の file node は status、viewed、未解決 comment 数を表示し、現在 diff で選択している file を太字にする。
+status の文字は `A`、`M`、`D`、`R` で変更種別を示し、untracked file は `?` で表示する。
+status の色は赤を unstaged、黄を partially staged、緑を staged に対応させる。
+補足 suffix は付けない。
 directory node は配下の状態を集約しない。
 tree cursor の移動は diff の位置を変えず、file node で `Enter` または `l` を押すと file header へ移動して diff に focus する。
 directory は `h`、`l`、`Enter` で移動、展開、折り畳みを行う。
-directory の展開状態は reload と表示 mode 切り替えをまたいで TUI セッション内だけで保持する。
-tree focus 中も `Tab` は表示 mode を切り替え、viewed の変更は diff pane の `z` だけで行う。
+directory の展開状態は reload をまたいで TUI セッション内だけで保持する。
+viewed の個別変更は diff pane の `z`、fully staged file の一括変更はどちらの pane でも `Z` で行う。
 
 コメント入力は TUI 内にインラインで展開する。
 確定は `Enter`、改行は常に `Ctrl+j`、キャンセルは `Esc` とする。
@@ -176,11 +182,10 @@ working tree の変更検知と agent の作業完了は、reload が成功す�
 filesystem watcher の access event は非破壊の読み取りを表すため、working tree の変更として扱わない。
 コメント入力、範囲選択、Approve の確認は、対応するモードの間だけ案内を表示する。
 表示優先順位は、確認、外部通知、操作結果、モードの案内、通常時のヒントとする。
-右側にはファイル位置、Approve 状態を表示し、表示モードを `mode: all` の形式で右端に常時表示する。
-表示モードの切り替えでは操作結果メッセージを表示しない。
+右側にはファイル位置と Approve 状態を表示する。
 メッセージを時間で自動消去しない。
 
-関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0011](adr/0011-filter-diff-display-by-index-state.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md) を参照する。
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
 
 ## project skill
 

@@ -17,7 +17,7 @@ agent edits the working tree (no commits)
   ↓
 miel shows all uncommitted changes (HEAD vs working tree + untracked)
   ↓
-reviewed files → mark viewed (z)
+reviewed files → optionally toggle stage (a) or mark viewed (z / Z)
 problem spots → comment (c) → submit (S)
   ↓
 agent runs `miel wait` and receives the next review (or `miel review` to print the latest)
@@ -100,8 +100,9 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `h` / `l`, `←` / `→` | scroll diff text left / right |
 | `Ctrl+b` | show or hide the file tree sidebar |
 | `Ctrl+w h` / `Ctrl+w l` | focus the file tree / diff pane |
-| `Tab` | switch diff mode through all / unstaged / staged |
+| `a` | toggle the current file staged / unstaged |
 | `z` | mark current file viewed or unviewed |
+| `Z` | mark all fully staged files viewed |
 | `gg` / `G` | top / bottom |
 | `v` | start line selection |
 | `c` / `Enter` | comment on line / selection (on a comment: edit) |

@@ -7,7 +7,6 @@
 ### Diff とコメント
 
 - diff の side-by-side 表示を追加する。
-- 未解決: file tree の status 表示で untracked と added が同じ緑の "A" になり区別できない。file_header は "(untracked)" サフィックスで区別している。区別するなら `status_label_color` の対応表を変更し、両ペインの表示を同時に変える。
 - diff から消えたファイルに残る outdated コメントを TUI で確認できるようにする。
 - 長いコメントを `$EDITOR` で入力できるようにする。
 - コメント入力中のカーソル移動と、末尾以外の編集を改善する。

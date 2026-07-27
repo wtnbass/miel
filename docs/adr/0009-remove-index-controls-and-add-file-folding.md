@@ -1,6 +1,6 @@
 # ADR 0009: index 操作を除き、ファイルを折り畳めるようにする
 
-- 状態: Accepted
+- 状態: Superseded by [ADR 0014](0014-restore-file-staging.md)
 - 決定日: 2026-07-23
 
 ## 背景

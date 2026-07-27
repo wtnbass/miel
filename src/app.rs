@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
 use crate::file_tree::{FileTree, compare_paths};
-use crate::git::{self, DiffView, FileDiff};
+use crate::git::{self, FileDiff, StageState};
 use crate::highlight::{FileHighlight, Highlighter};
 use crate::review::{self, Entry};
 use crate::runtime::Runtime;
@@ -112,10 +112,9 @@ pub struct App {
     pub show_help: bool,
     pub help_scroll: usize,
     pub kitty_protocol: bool,
-    // Approve と outdated 判定の対象。表示フィルタにかかわらず常に All。
+    // Approve と outdated 判定の対象。
     all_files: Vec<FileDiff>,
     pub files: Vec<FileDiff>,
-    pub diff_view: DiffView,
     pub rows: Vec<Row>,
     pub comment_lines: Vec<Vec<String>>,
     pub cursor: usize,
@@ -167,7 +166,6 @@ impl App {
             kitty_protocol,
             all_files: Vec::new(),
             files: Vec::new(),
-            diff_view: DiffView::All,
             rows: Vec::new(),
             comment_lines: Vec::new(),
             cursor: 0,
@@ -301,8 +299,8 @@ impl App {
             self.pending_window = true;
             return;
         }
-        if key.code == KeyCode::Tab {
-            self.cycle_diff_view();
+        if key.code == KeyCode::Char('Z') {
+            self.mark_staged_files_viewed();
             return;
         }
         if self.focus == Pane::Tree {
@@ -343,6 +341,7 @@ impl App {
             KeyCode::Char('J') => self.jump(1, Row::is_hunk_start),
             KeyCode::Char('K') => self.jump(-1, Row::is_hunk_start),
             KeyCode::Char(' ') => self.page_move(self.half_page() * 2),
+            KeyCode::Char('a') => self.toggle_current_file_staged(),
             KeyCode::Char('z') => self.toggle_file_viewed(),
             KeyCode::Char('v') => self.toggle_select(),
             KeyCode::Char('c') | KeyCode::Enter => self.open_comment_input(),
@@ -389,6 +388,11 @@ impl App {
                     self.open_tree_file(file);
                 } else {
                     self.file_tree.toggle_directory();
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(file) = self.file_tree.selected_file() {
+                    self.toggle_file_staged(file);
                 }
             }
             KeyCode::Char('g') => self.pending_g = true,
@@ -917,25 +921,72 @@ impl App {
         }
     }
 
-    fn cycle_diff_view(&mut self) {
-        let next = self.diff_view.next();
-        let result = (|| {
-            let all_files = git::collect_diff(&self.repo)?;
-            let display_files = if next == DiffView::All {
-                all_files.clone()
-            } else {
-                git::collect_diff_for(&self.repo, next)?
-            };
-            Ok::<_, anyhow::Error>((all_files, display_files))
-        })();
+    fn toggle_current_file_staged(&mut self) {
+        let Some(file) = self.rows.get(self.cursor).map(Row::file_index) else {
+            return;
+        };
+        self.toggle_file_staged(file);
+    }
+
+    fn toggle_file_staged(&mut self, file: usize) {
+        let Some(diff) = self.files.get(file) else {
+            return;
+        };
+        let path = diff.path.clone();
+        let was_staged = diff.stage == StageState::Staged;
+        let result = if was_staged {
+            git::unstage_file(&self.repo, diff)
+        } else {
+            git::stage_file(&self.repo, diff)
+        };
         match result {
-            Ok((all_files, display_files)) => {
-                self.diff_view = next;
-                self.select_anchor = None;
-                self.set_all_files_with_display(all_files, display_files);
+            Ok(()) => {
+                self.reload();
+                if self.status_message.is_none() {
+                    self.status_message = Some(if was_staged {
+                        format!("unstaged {path}")
+                    } else {
+                        format!("staged {path}")
+                    });
+                }
             }
-            Err(err) => self.status_message = Some(format!("mode switch failed: {err}")),
+            Err(err) => self.status_message = Some(format!("stage toggle failed: {err}")),
         }
+    }
+
+    fn mark_staged_files_viewed(&mut self) {
+        let viewed: anyhow::Result<Vec<(String, String)>> = self
+            .all_files
+            .iter()
+            .filter(|file| file.stage == StageState::Staged)
+            .filter(|file| !self.viewed_files.contains_key(&file.path))
+            .map(|file| {
+                Ok((
+                    file.path.clone(),
+                    git::diff_hash(&self.repo, std::slice::from_ref(file))?,
+                ))
+            })
+            .collect();
+        let viewed = match viewed {
+            Ok(viewed) => viewed,
+            Err(err) => {
+                self.status_message = Some(format!("viewed state failed: {err}"));
+                return;
+            }
+        };
+        if viewed.is_empty() {
+            self.status_message = Some("no unviewed staged files".into());
+            return;
+        }
+        let count = viewed.len();
+        if let Err(err) = self.store.set_viewed_many(viewed) {
+            self.status_message = Some(format!("state save failed: {err}"));
+            return;
+        }
+        self.viewed_files = self.store.viewed_files().clone();
+        self.select_anchor = None;
+        self.refresh_rows();
+        self.status_message = Some(format!("marked {count} staged file(s) viewed"));
     }
 
     pub fn is_file_viewed(&self, file: usize) -> bool {
@@ -990,22 +1041,13 @@ impl App {
     }
 
     pub fn reload(&mut self) {
-        let result = (|| {
-            let all_files = git::collect_diff(&self.repo)?;
-            let display_files = if self.diff_view == DiffView::All {
-                all_files.clone()
-            } else {
-                git::collect_diff_for(&self.repo, self.diff_view)?
-            };
-            Ok::<_, anyhow::Error>((all_files, display_files))
-        })();
-        match result {
-            Ok((all_files, display_files)) => {
+        match git::collect_diff(&self.repo) {
+            Ok(files) => {
                 self.status_message = None;
                 self.fs_changed = false;
                 self.agent_done = false;
                 self.sync_session();
-                self.set_all_files_with_display(all_files, display_files);
+                self.set_all_files(files);
                 let _ = self.runtime.clear_done();
             }
             Err(err) => self.status_message = Some(format!("reload failed: {err}")),
@@ -1056,22 +1098,12 @@ impl App {
 
     fn set_all_files(&mut self, files: Vec<FileDiff>) {
         let display_files = files.clone();
-        self.set_all_files_with_display(files, display_files);
-    }
-
-    fn set_all_files_with_display(
-        &mut self,
-        all_files: Vec<FileDiff>,
-        display_files: Vec<FileDiff>,
-    ) {
-        match git::diff_hash(&self.repo, &all_files)
-            .and_then(|hash| self.store.sync_approval(&hash))
-        {
+        match git::diff_hash(&self.repo, &files).and_then(|hash| self.store.sync_approval(&hash)) {
             Ok(true) => self.status_message = Some("changes since approval".into()),
             Ok(false) => {}
             Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
         }
-        self.all_files = all_files;
+        self.all_files = files;
         let current_hashes: anyhow::Result<HashMap<String, String>> = self
             .all_files
             .iter()
@@ -1597,7 +1629,7 @@ fn nearest_line_in_containing_hunk(file: &FileDiff, hint: u32) -> Option<(usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{DiffLine, FileStatus, Hunk};
+    use crate::git::{DiffLine, FileStatus, Hunk, StageState};
     use git2::Signature;
 
     fn line(origin: char, content: &str) -> DiffLine {
@@ -1630,6 +1662,7 @@ mod tests {
             path: path.into(),
             old_path: None,
             status: FileStatus::Modified,
+            stage: StageState::Unstaged,
             is_binary: false,
             hunks,
         }
@@ -1922,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle_diff_view_keeps_cursor_on_the_same_diff_line() {
+    fn tab_does_not_change_the_diff() {
         let (_dir, _state, mut app) = committed_app_with_second_file();
         app.move_cursor(1);
         let before = app.rows[app.cursor];
@@ -1951,85 +1984,66 @@ mod tests {
     }
 
     #[test]
-    fn diff_filter_cycles_all_unstaged_staged() {
+    fn a_toggles_current_file_between_staged_and_unstaged() {
+        let (_dir, _state, mut app) = committed_app();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.files[0].stage, StageState::Staged);
+        assert_eq!(app.status_message.as_deref(), Some("staged a"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.files[0].stage, StageState::Unstaged);
+        assert_eq!(app.status_message.as_deref(), Some("unstaged a"));
+    }
+
+    #[test]
+    fn a_stages_remaining_changes_in_a_partially_staged_file() {
         let (dir, _state, mut app) = committed_app();
         let mut index = app.repo.index().unwrap();
         index.add_path(Path::new("a")).unwrap();
         index.write().unwrap();
         std::fs::write(dir.path().join("a"), "three\n").unwrap();
         app.reload();
+        assert_eq!(app.files[0].stage, StageState::Partial);
 
-        assert_eq!(app.diff_view, DiffView::All);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+
+        assert_eq!(app.files[0].stage, StageState::Staged);
         assert!(
             app.files[0].hunks[0]
                 .lines
                 .iter()
-                .any(|line| line.origin == '-' && line.content == "one")
+                .any(|line| line.origin == '+' && line.content == "three")
         );
-
-        app.toggle_file_viewed();
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.diff_view, DiffView::Unstaged);
-        assert!(app.is_file_viewed(0));
-        assert_eq!(app.status_message, None);
-        assert!(
-            app.files[0].hunks[0]
-                .lines
-                .iter()
-                .any(|line| line.origin == '-' && line.content == "two")
-        );
-
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.diff_view, DiffView::Staged);
-        assert!(
-            app.files[0].hunks[0]
-                .lines
-                .iter()
-                .any(|line| line.origin == '+' && line.content == "two")
-        );
-
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.diff_view, DiffView::All);
     }
 
     #[test]
-    fn approve_uses_all_changes_when_filtered_view_is_empty() {
-        let (_dir, _state, mut app) = committed_app();
+    fn uppercase_z_marks_only_fully_staged_files_viewed() {
+        let (dir, _state, mut app) = committed_app_with_second_file();
+
+        // a は partial。
         let mut index = app.repo.index().unwrap();
         index.add_path(Path::new("a")).unwrap();
         index.write().unwrap();
+        std::fs::write(dir.path().join("a"), "three\n").unwrap();
+
+        // b は fully staged、c は unstaged。
+        std::fs::write(dir.path().join("b"), "two\n").unwrap();
+        let mut index = app.repo.index().unwrap();
+        index.add_path(Path::new("b")).unwrap();
+        index.write().unwrap();
+        std::fs::write(dir.path().join("c"), "new\n").unwrap();
         app.reload();
 
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.diff_view, DiffView::Unstaged);
-        assert!(app.files.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
-        assert!(app.store.approved_diff_hash().is_some());
-    }
-
-    #[test]
-    fn filtering_out_a_commented_file_does_not_mark_comment_outdated() {
-        let (_dir, _state, mut app) = committed_app();
-        app.store
-            .add(
-                "a".into(),
-                Anchor::Lines {
-                    snippet: vec!["+two".into()],
-                    line: Some(1),
-                },
-                "keep this".into(),
-            )
-            .unwrap();
-        app.store.begin_round().unwrap();
-        let mut index = app.repo.index().unwrap();
-        index.add_path(Path::new("a")).unwrap();
-        index.write().unwrap();
-
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-
-        assert!(app.files.is_empty());
-        assert_eq!(app.store.comments[0].status, CommentStatus::Open);
+        assert!(!app.store.viewed_files().contains_key("a"));
+        assert!(app.store.viewed_files().contains_key("b"));
+        assert!(!app.store.viewed_files().contains_key("c"));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("marked 1 staged file(s) viewed")
+        );
     }
 
     #[test]

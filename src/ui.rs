@@ -9,26 +9,28 @@ use crate::app::{
     App, COMMENT_PREFIX_WIDTH, Confirm, InputState, Pane, Row, comment_content_width, wrap_text,
 };
 use crate::file_tree::{Node, NodeKind};
-use crate::git::{FileDiff, FileStatus};
+use crate::git::{FileDiff, FileStatus, StageState};
 use crate::highlight;
 use crate::state::{Comment, CommentStatus};
+use crate::theme;
 
-const ADD_BG: Color = Color::Rgb(0, 45, 0);
-const ADD_EMPH_BG: Color = Color::Rgb(0, 95, 0);
-const DEL_BG: Color = Color::Rgb(70, 0, 0);
-const DEL_EMPH_BG: Color = Color::Rgb(135, 0, 10);
-const FILE_HEADER_BG: Color = Color::Rgb(40, 46, 58);
-const CURRENT_FILE_BG: Color = Color::Rgb(32, 38, 48);
 const SIDEBAR_WIDTH: u16 = 32;
 
 // file_header と tree_line で同じ status 表示にするための単一の対応表
-fn status_label_color(status: FileStatus) -> (&'static str, Color) {
-    match status {
-        FileStatus::Added | FileStatus::Untracked => ("A", Color::Green),
-        FileStatus::Modified => ("M", Color::Yellow),
-        FileStatus::Deleted => ("D", Color::Red),
-        FileStatus::Renamed => ("R", Color::Magenta),
-    }
+fn status_label_color(status: FileStatus, stage: StageState) -> (&'static str, Color) {
+    let label = match status {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed => "R",
+        FileStatus::Untracked => "?",
+    };
+    let color = match stage {
+        StageState::Unstaged => theme::DELETED,
+        StageState::Partial => theme::MODIFIED,
+        StageState::Staged => theme::ADDED,
+    };
+    (label, color)
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -48,9 +50,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if app.rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(app.diff_view.empty_message())
-                .centered()
-                .dim(),
+            Paragraph::new("no uncommitted changes").centered().dim(),
             diff_area,
         );
     } else {
@@ -68,7 +68,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     let border_style = if app.focus == Pane::Tree {
-        Style::default().cyan().add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().dim()
     };
@@ -131,7 +133,7 @@ fn tree_line(app: &App, node: &Node, width: usize, selected: bool, current: bool
             let Some(file) = app.files.get(file_index) else {
                 return Line::default();
             };
-            let (status, color) = status_label_color(file.status);
+            let (status, color) = status_label_color(file.status, file.stage);
             let mut badges = String::new();
             if app.is_file_viewed(file_index) {
                 badges.push_str(" ✓");
@@ -152,16 +154,34 @@ fn tree_line(app: &App, node: &Node, width: usize, selected: bool, current: bool
     let label_width = width.saturating_sub(badge_width);
     let label = truncate_with_ellipsis(&label, label_width);
     let padding = width.saturating_sub(label.width() + badge_width);
-    let mut style = color
-        .map(|color| Style::default().fg(color))
-        .unwrap_or_default();
+    let mut style = Style::default();
     if current {
-        style = style.bg(CURRENT_FILE_BG).add_modifier(Modifier::BOLD);
+        style = style
+            .bg(theme::CURRENT_FILE_BG)
+            .add_modifier(Modifier::BOLD);
     }
     if selected {
-        style = style.add_modifier(Modifier::REVERSED);
+        style = style.bg(theme::CURSOR_BG).add_modifier(Modifier::BOLD);
     }
-    Line::from(format!("{label}{}{badges}", " ".repeat(padding))).style(style)
+    let mut spans = match color {
+        Some(color) => {
+            let status_start = indent.len() + 2;
+            if label.len() > status_start {
+                vec![
+                    Span::from(label[..status_start].to_string()),
+                    Span::from(label[status_start..=status_start].to_string())
+                        .fg(color)
+                        .bold(),
+                    Span::from(label[status_start + 1..].to_string()),
+                ]
+            } else {
+                vec![Span::from(label)]
+            }
+        }
+        None => vec![Span::from(label)],
+    };
+    spans.push(Span::from(format!("{}{badges}", " ".repeat(padding))));
+    Line::from(spans).style(style)
 }
 
 fn truncate_with_ellipsis(text: &str, width: usize) -> String {
@@ -262,17 +282,13 @@ fn draw_diff(frame: &mut Frame, app: &mut App, area: Rect) {
     lines.extend(rows_snapshot.into_iter().map(|(idx, row)| {
         let selected = selection.is_some_and(|(start, end)| idx >= start && idx <= end)
             && matches!(row, Row::Line(..));
-        // 選択中はシンタックス背景をやめて選択色を優先する
-        let mut line = render_row(app, &row, selected, area.width);
-        // カーソル・選択のハイライトも全幅で塗る
-        if selected || idx == app.cursor {
-            line = pad_line(line, area.width);
-        }
-        if selected {
-            line = line.on_dark_gray();
-        }
+        let mut line = render_row(app, &row, area.width);
+        // foreground は保ったまま、選択とカーソルの背景だけを静かに重ねる。
+        // REVERSED は syntax の色ごとに強い色面を作るため使わない。
         if idx == app.cursor {
-            line = line.reversed();
+            line = paint_line_background(line, area.width, theme::CURSOR_BG);
+        } else if selected {
+            line = paint_line_background(line, area.width, theme::SELECTION_BG);
         }
         line
     }));
@@ -319,13 +335,13 @@ fn input_visual(
     let header = usize::from(input.editing.is_none());
     if header == 1 {
         lines.push(Line::from(vec![
-            "  ● ".cyan(),
-            "comment (new)".cyan().bold(),
+            "  ● ".fg(theme::ACCENT),
+            "comment (new)".fg(theme::ACCENT).bold(),
         ]));
     }
     lines.extend(
         body.iter()
-            .map(|text| Line::from(vec!["  ┃ ".cyan(), Span::from(text.clone())])),
+            .map(|text| Line::from(vec!["  ┃ ".fg(theme::ACCENT), Span::from(text.clone())])),
     );
     lines.push(
         Line::from(format!(
@@ -356,10 +372,19 @@ fn pad_line(mut line: Line<'static>, width: u16) -> Line<'static> {
     line
 }
 
-fn render_row(app: &App, row: &Row, plain: bool, width: u16) -> Line<'static> {
+fn paint_line_background(mut line: Line<'static>, width: u16, bg: Color) -> Line<'static> {
+    line = pad_line(line, width);
+    line.style = line.style.bg(bg);
+    for span in &mut line.spans {
+        span.style = span.style.bg(bg);
+    }
+    line
+}
+
+fn render_row(app: &App, row: &Row, width: u16) -> Line<'static> {
     match *row {
         Row::File(f) => file_header(app, f, width),
-        Row::Hunk(f, h) => Line::from(app.files[f].hunks[h].header.clone().cyan().dim()),
+        Row::Hunk(f, h) => Line::from(app.files[f].hunks[h].header.clone().fg(theme::ACCENT).dim()),
         Row::CommentHeader {
             comment, matched, ..
         } => comment_header(&app.store.comments[comment], matched),
@@ -370,24 +395,24 @@ fn render_row(app: &App, row: &Row, plain: bool, width: u16) -> Line<'static> {
                 .and_then(|lines| lines.get(line))
                 .cloned()
                 .unwrap_or_default();
-            Line::from(vec!["  ┃ ".blue(), Span::from(body)])
+            Line::from(vec!["  ┃ ".fg(theme::ACCENT), Span::from(body)])
         }
-        Row::Line(f, h, l) => diff_line(app, f, h, l, plain, width),
+        Row::Line(f, h, l) => diff_line(app, f, h, l, width),
     }
 }
 
-fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -> Line<'static> {
+fn diff_line(app: &App, f: usize, h: usize, l: usize, width: u16) -> Line<'static> {
     let line = &app.files[f].hunks[h].lines[l];
     let lineno = |n: Option<u32>| match n {
         Some(n) => format!("{n:>4}"),
         None => "    ".into(),
     };
     let gutter = format!("{} {} ", lineno(line.old_lineno), lineno(line.new_lineno));
-    let highlight = (!plain).then(|| app.highlights.get(&f)).flatten();
+    let highlight = app.highlights.get(&f);
     // 背景色は行番号ガターから行末まで全幅で塗る
     let (base_bg, emph_bg) = match line.origin {
-        '+' if highlight.is_some() => (Some(ADD_BG), Some(ADD_EMPH_BG)),
-        '-' if highlight.is_some() => (Some(DEL_BG), Some(DEL_EMPH_BG)),
+        '+' if highlight.is_some() => (Some(theme::ADD_BG), Some(theme::ADD_EMPH_BG)),
+        '-' if highlight.is_some() => (Some(theme::DEL_BG), Some(theme::DEL_EMPH_BG)),
         _ => (None, None),
     };
     let with_bg = |span: Span<'static>| match base_bg {
@@ -395,8 +420,8 @@ fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -
         None => span,
     };
     let origin = match line.origin {
-        '+' => "+".green(),
-        '-' => "-".red(),
+        '+' => "+".fg(theme::ADDED),
+        '-' => "-".fg(theme::DELETED),
         _ => " ".into(),
     };
 
@@ -417,8 +442,8 @@ fn diff_line(app: &App, f: usize, h: usize, l: usize, plain: bool, width: u16) -
             content_spans.extend(highlight::decorate(styled, emph, base_bg, emph_bg));
         }
         None => content_spans.push(match line.origin {
-            '+' => line.content.clone().green(),
-            '-' => line.content.clone().red(),
+            '+' => line.content.clone().fg(theme::ADDED),
+            '-' => line.content.clone().fg(theme::DELETED),
             _ => Span::from(line.content.clone()),
         }),
     }
@@ -481,9 +506,8 @@ fn scroll_spans(spans: Vec<Span<'static>>, mut offset: usize) -> Vec<Span<'stati
 fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
     let file: &FileDiff = &app.files[file_index];
     let viewed = app.is_file_viewed(file_index);
-    let (label, color) = status_label_color(file.status);
+    let (label, color) = status_label_color(file.status, file.stage);
     let path_text = match file.status {
-        FileStatus::Untracked => format!("{} (untracked)", file.path),
         FileStatus::Renamed => format!(
             "{} → {}",
             file.old_path.as_deref().unwrap_or_default(),
@@ -491,11 +515,11 @@ fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
         ),
         _ => file.path.clone(),
     };
-    let styled_path = Span::from(path_text).fg(color);
     let disclosure = if viewed { "▸" } else { "▾" };
     let mut spans = vec![
-        Span::from(format!(" {disclosure} {label} ")).bold(),
-        styled_path.bold(),
+        Span::from(format!(" {disclosure} ")),
+        Span::from(format!("{label} ")).fg(color).bold(),
+        Span::from(path_text).bold(),
     ];
     if file.is_binary {
         spans.push(" (binary)".dim());
@@ -511,11 +535,11 @@ fn file_header(app: &App, file_index: usize, width: u16) -> Line<'static> {
             .count();
         spans.push("  viewed".dim());
         if unresolved > 0 {
-            spans.push(format!(" · {unresolved} unresolved").yellow());
+            spans.push(format!(" · {unresolved} unresolved").fg(theme::MODIFIED));
         }
     }
     // 全幅のバーとして描く (ファイルの区切りを視覚的に立てる)
-    pad_line(Line::from(spans), width).style(Style::default().bg(FILE_HEADER_BG))
+    pad_line(Line::from(spans), width).style(Style::default().bg(theme::FILE_HEADER_BG))
 }
 
 fn comment_header(comment: &Comment, matched: bool) -> Line<'static> {
@@ -529,9 +553,9 @@ fn comment_header(comment: &Comment, matched: bool) -> Line<'static> {
         Some(round) => format!("comment ({status} · round {round})"),
         None => format!("comment ({status})"),
     };
-    let mut spans = vec!["  ● ".blue(), label.blue().bold()];
+    let mut spans = vec!["  ● ".fg(theme::ACCENT), label.fg(theme::ACCENT).bold()];
     if !matched {
-        spans.push(" · original line not found".yellow().dim());
+        spans.push(" · original line not found".fg(theme::MODIFIED).dim());
     }
     if comment.status == CommentStatus::Resolved {
         return Line::from(spans).dim();
@@ -544,13 +568,13 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         let prompt = match confirm {
             Confirm::ApproveWithComments => " unresolved comments remain — approve anyway? (y/n) ",
         };
-        Line::from(prompt.yellow())
+        Line::from(prompt.fg(theme::MODIFIED))
     } else if app.agent_done {
-        Line::from(" agent done — press r to reload ".yellow())
+        Line::from(" agent done — press r to reload ".fg(theme::MODIFIED))
     } else if app.fs_changed {
-        Line::from(" changes detected — press r to reload ".yellow())
+        Line::from(" changes detected — press r to reload ".fg(theme::MODIFIED))
     } else if let Some(message) = &app.status_message {
-        Line::from(format!(" {message} ").yellow())
+        Line::from(format!(" {message} ").fg(theme::MODIFIED))
     } else if app.input.is_some() {
         Line::from(format!(
             " Enter save · {} newline · Ctrl+h delete · Esc cancel ",
@@ -558,15 +582,17 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         ))
         .dim()
     } else if app.focus == Pane::Tree {
-        Line::from(" j/k move · h/l collapse/open · Enter select · Ctrl+w l diff · Ctrl+b hide ")
-            .dim()
+        Line::from(
+            " j/k move · h/l collapse/open · Enter select · a stage toggle · Z staged viewed · Ctrl+w l diff · Ctrl+b hide ",
+        )
+        .dim()
     } else if app.select_anchor.is_some() {
         Line::from(" j/k extend · c comment · Esc cancel ").dim()
     } else if app.on_comment_header() {
         Line::from(" Enter edit · x resolve · d delete · Alt+j/k comments ").dim()
     } else {
         Line::from(
-            " Ctrl+b files · Tab mode · z viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
+            " Ctrl+b files · a stage toggle · z viewed · Z staged viewed · v select · c comment · S submit · r reload · A approve · ? help · q quit ",
         )
         .dim()
     };
@@ -576,10 +602,8 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         right.push(format!("file {current}/{total} ").dim());
     }
     if app.store.approved_diff_hash().is_some() {
-        right.push("approved ".green().bold());
+        right.push("approved ".fg(theme::ADDED).bold());
     }
-    right.push(format!("mode: {} ", app.diff_view.label()).cyan().bold());
-
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
 }
@@ -593,7 +617,7 @@ fn help_entry(key: &'static str, action: &'static str) -> Line<'static> {
 
 fn help_lines() -> Vec<Line<'static>> {
     vec![
-        Line::from("Navigation").cyan().bold(),
+        Line::from("Navigation").fg(theme::ACCENT).bold(),
         help_entry("j / Down", "next line"),
         help_entry("k / Up", "previous line"),
         help_entry("J / Shift+Down", "next hunk"),
@@ -613,7 +637,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("Ctrl+w h", "focus file tree"),
         help_entry("Ctrl+w l", "focus diff"),
         Line::default(),
-        Line::from("File tree").cyan().bold(),
+        Line::from("File tree").fg(theme::ACCENT).bold(),
         help_entry("j / Down", "next node"),
         help_entry("k / Up", "previous node"),
         help_entry("h / Left", "collapse directory or move to parent"),
@@ -622,9 +646,10 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("gg", "first node"),
         help_entry("G", "last node"),
         Line::default(),
-        Line::from("Review").cyan().bold(),
-        help_entry("Tab", "switch diff mode: all / unstaged / staged"),
+        Line::from("Review").fg(theme::ACCENT).bold(),
+        help_entry("a", "toggle current file staged or unstaged"),
         help_entry("z", "mark current file viewed or unviewed"),
+        help_entry("Z", "mark all staged files viewed"),
         help_entry("v", "start line selection"),
         help_entry("c / Enter", "comment or edit comment"),
         help_entry("C", "file-level comment"),
@@ -633,11 +658,11 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("S", "submit review"),
         help_entry("A", "approve current changes"),
         Line::default(),
-        Line::from("Files").cyan().bold(),
+        Line::from("Files").fg(theme::ACCENT).bold(),
         help_entry("e", "open in $EDITOR"),
         help_entry("r", "reload diff"),
         Line::default(),
-        Line::from("Application").cyan().bold(),
+        Line::from("Application").fg(theme::ACCENT).bold(),
         help_entry("q", "quit"),
         help_entry("?", "toggle help"),
         help_entry("Esc", "close help"),
@@ -710,6 +735,7 @@ mod tests {
             path: "a.txt".into(),
             old_path: None,
             status: FileStatus::Modified,
+            stage: StageState::Unstaged,
             is_binary: false,
             hunks: vec![Hunk {
                 header: "@@ -1 +1 @@".into(),
@@ -908,8 +934,67 @@ mod tests {
 
         let line = tree_line(&app, &node, 30, false, true);
 
-        assert_eq!(line.style.bg, Some(CURRENT_FILE_BG));
+        assert_eq!(line.style.bg, Some(theme::CURRENT_FILE_BG));
         assert!(line.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn file_names_keep_the_terminal_foreground() {
+        let (_dir, app) = rendering_app(None);
+        let node = Node {
+            path: "a.txt".into(),
+            name: "a.txt".into(),
+            depth: 0,
+            kind: NodeKind::File { file_index: 0 },
+        };
+
+        let tree = tree_line(&app, &node, 30, false, false);
+        assert_eq!(tree.spans[1].content, "M");
+        assert_eq!(tree.spans[1].style.fg, Some(theme::DELETED));
+        assert_eq!(tree.spans[2].content, " a.txt");
+        assert_eq!(tree.spans[2].style.fg, None);
+
+        let header = file_header(&app, 0, 30);
+        assert_eq!(header.spans[1].content, "M ");
+        assert_eq!(header.spans[1].style.fg, Some(theme::DELETED));
+        assert_eq!(header.spans[2].content, "a.txt");
+        assert_eq!(header.spans[2].style.fg, None);
+    }
+
+    #[test]
+    fn tree_cursor_uses_a_quiet_background_instead_of_reverse_video() {
+        let (_dir, app) = rendering_app(None);
+        let node = Node {
+            path: "a.txt".into(),
+            name: "a.txt".into(),
+            depth: 0,
+            kind: NodeKind::File { file_index: 0 },
+        };
+
+        let line = tree_line(&app, &node, 30, true, false);
+
+        assert_eq!(line.style.bg, Some(theme::CURSOR_BG));
+        assert!(!line.style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn line_highlight_keeps_foreground_and_overrides_every_background() {
+        let line = Line::from(vec![
+            "old".fg(theme::DELETED).bg(theme::DEL_BG),
+            "new".fg(theme::ADDED).bg(theme::ADD_BG),
+        ]);
+
+        let line = paint_line_background(line, 10, theme::SELECTION_BG);
+
+        assert_eq!(line.width(), 10);
+        assert_eq!(line.spans[0].style.fg, Some(theme::DELETED));
+        assert_eq!(line.spans[1].style.fg, Some(theme::ADDED));
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme::SELECTION_BG))
+        );
+        assert!(!line.style.add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
@@ -932,14 +1017,42 @@ mod tests {
         assert!(!lines.iter().any(|line| line.contains("Enter edit")));
     }
 
-    // Untracked は Added と同じ "A" 表示に畳む、という仕様の固定。
-    // (両ペインの一致自体は status_label_color の共有で構造的に保証される)
     #[test]
-    fn untracked_shares_added_status_label_and_color() {
+    fn untracked_uses_a_single_red_question_mark() {
         assert_eq!(
-            status_label_color(FileStatus::Untracked),
-            status_label_color(FileStatus::Added)
+            status_label_color(FileStatus::Untracked, StageState::Unstaged),
+            ("?", theme::DELETED)
         );
+
+        let (_dir, mut app) = rendering_app(None);
+        app.files[0].status = FileStatus::Untracked;
+        let header = file_header(&app, 0, 30);
+        let rendered = line_text(&header);
+        assert_eq!(rendered.trim_end(), " ▾ ? a.txt");
+        assert!(!rendered.contains("untracked"));
+    }
+
+    #[test]
+    fn status_color_represents_index_state_regardless_of_change_kind() {
+        for status in [
+            FileStatus::Added,
+            FileStatus::Modified,
+            FileStatus::Deleted,
+            FileStatus::Renamed,
+        ] {
+            assert_eq!(
+                status_label_color(status, StageState::Unstaged).1,
+                theme::DELETED
+            );
+            assert_eq!(
+                status_label_color(status, StageState::Partial).1,
+                theme::MODIFIED
+            );
+            assert_eq!(
+                status_label_color(status, StageState::Staged).1,
+                theme::ADDED
+            );
+        }
     }
 
     #[test]

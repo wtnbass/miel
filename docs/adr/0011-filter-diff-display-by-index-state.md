@@ -1,7 +1,10 @@
 # ADR 0011: index 状態で diff の表示を切り替える
 
-- 状態: Accepted
+- 状態: Superseded by [ADR 0015](0015-use-stage-toggle-without-diff-modes.md)
 - 決定日: 2026-07-24
+
+TUI から index を変更しない決定は [ADR 0014](0014-restore-file-staging.md) が置き換えた。
+diff 表示モードに関する決定は引き続き有効である。
 
 ## 背景
 

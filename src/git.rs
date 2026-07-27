@@ -1,7 +1,9 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::{Context, Result};
-use git2::{Delta, DiffFindOptions, DiffOptions, Repository};
+use git2::{Delta, DiffFindOptions, DiffOptions, Repository, Status, StatusOptions};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -9,6 +11,7 @@ pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
     pub status: FileStatus,
+    pub stage: StageState,
     pub is_binary: bool,
     pub hunks: Vec<Hunk>,
 }
@@ -21,13 +24,20 @@ pub fn head_id(repo: &Repository) -> Option<String> {
     Some(repo.head().ok()?.target()?.to_string())
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
     Added,
     Modified,
     Deleted,
     Renamed,
     Untracked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageState {
+    Unstaged,
+    Partial,
+    Staged,
 }
 
 #[derive(Clone)]
@@ -44,45 +54,8 @@ pub struct DiffLine {
     pub content: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffView {
-    All,
-    Unstaged,
-    Staged,
-}
-
-impl DiffView {
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::Unstaged,
-            Self::Unstaged => Self::Staged,
-            Self::Staged => Self::All,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Unstaged => "unstaged",
-            Self::Staged => "staged",
-        }
-    }
-
-    pub fn empty_message(self) -> &'static str {
-        match self {
-            Self::All => "no uncommitted changes",
-            Self::Unstaged => "no unstaged changes",
-            Self::Staged => "no staged changes",
-        }
-    }
-}
-
 // 未コミットの全変更 (HEAD vs working tree + untracked) を集める。
 pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
-    collect_diff_for(repo, DiffView::All)
-}
-
-pub fn collect_diff_for(repo: &Repository, view: DiffView) -> Result<Vec<FileDiff>> {
     let head_tree = match repo.head() {
         Ok(head) => Some(head.peel_to_tree()?),
         // unborn HEAD (コミットがまだない) は全ファイルが untracked 扱いになる
@@ -90,24 +63,13 @@ pub fn collect_diff_for(repo: &Repository, view: DiffView) -> Result<Vec<FileDif
     };
 
     let mut opts = DiffOptions::new();
-    if view != DiffView::Staged {
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
-    }
-    let mut diff = match view {
-        DiffView::All => {
-            repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))?
-        }
-        DiffView::Unstaged => repo.diff_index_to_workdir(None, Some(&mut opts))?,
-        DiffView::Staged => repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?,
-    };
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true);
+    let mut diff = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))?;
     let mut find = DiffFindOptions::new();
-    find.renames(true);
+    find.renames(true).for_untracked(true);
     // workdir 側の rename は「削除 + untracked」として現れる。
-    if view != DiffView::Staged {
-        find.for_untracked(true);
-    }
     diff.find_similar(Some(&mut find))?;
 
     let files = RefCell::new(Vec::<FileDiff>::new());
@@ -125,6 +87,7 @@ pub fn collect_diff_for(repo: &Repository, view: DiffView) -> Result<Vec<FileDif
                     .flatten()
                     .map(|p| p.display().to_string()),
                 status: file_status(delta.status()),
+                stage: StageState::Unstaged,
                 is_binary: false,
                 hunks: Vec::new(),
             });
@@ -166,7 +129,9 @@ pub fn collect_diff_for(repo: &Repository, view: DiffView) -> Result<Vec<FileDif
         }),
     )?;
 
-    Ok(files.into_inner())
+    let mut files = files.into_inner();
+    annotate_stage_state(repo, &mut files)?;
+    Ok(files)
 }
 
 // HEAD に対する現在の差分内容を識別する。index の状態は意図的に含めない。
@@ -209,6 +174,78 @@ pub fn diff_hash(repo: &Repository, files: &[FileDiff]) -> Result<String> {
         }
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+// worktree にある現在のファイル全体を index へ追加する。
+// 削除と rename は、対応する古い path を index から除去する。
+pub fn stage_file(repo: &Repository, file: &FileDiff) -> Result<()> {
+    let mut index = repo.index()?;
+    let workdir = repo.workdir().context("bare repository")?;
+    if std::fs::symlink_metadata(workdir.join(&file.path)).is_ok() {
+        index.add_path(Path::new(&file.path))?;
+    } else {
+        remove_index_path(&mut index, &file.path)?;
+    }
+    if let Some(old_path) = &file.old_path {
+        remove_index_path(&mut index, old_path)?;
+    }
+    index.write()?;
+    Ok(())
+}
+
+// HEAD の内容で対象 path の index entry を置き換える。
+// unborn HEAD では target を None にして、staged された新規 entry を取り除く。
+pub fn unstage_file(repo: &Repository, file: &FileDiff) -> Result<()> {
+    let target = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    let mut paths = vec![file.path.as_str()];
+    if let Some(old_path) = &file.old_path {
+        paths.push(old_path);
+    }
+    repo.reset_default(target.as_ref().map(|commit| commit.as_object()), paths)?;
+    Ok(())
+}
+
+fn remove_index_path(index: &mut git2::Index, path: &str) -> Result<()> {
+    let path = Path::new(path);
+    if index.get_path(path, 0).is_some() {
+        index.remove_path(path)?;
+    }
+    Ok(())
+}
+
+fn annotate_stage_state(repo: &Repository, files: &mut [FileDiff]) -> Result<()> {
+    const INDEX: Status = Status::INDEX_NEW
+        .union(Status::INDEX_MODIFIED)
+        .union(Status::INDEX_DELETED)
+        .union(Status::INDEX_RENAMED)
+        .union(Status::INDEX_TYPECHANGE);
+    const WORKTREE: Status = Status::WT_MODIFIED
+        .union(Status::WT_NEW)
+        .union(Status::WT_DELETED)
+        .union(Status::WT_RENAMED)
+        .union(Status::WT_TYPECHANGE);
+
+    let statuses = repo.statuses(Some(
+        StatusOptions::new()
+            .include_untracked(true)
+            .recurse_untracked_dirs(true),
+    ))?;
+    let by_path: HashMap<String, Status> = statuses
+        .iter()
+        .filter_map(|entry| Some((entry.path().ok()?.to_string(), entry.status())))
+        .collect();
+
+    for file in files {
+        let Some(status) = by_path.get(&file.path) else {
+            continue;
+        };
+        file.stage = match (status.intersects(INDEX), status.intersects(WORKTREE)) {
+            (true, true) => StageState::Partial,
+            (true, false) => StageState::Staged,
+            (false, _) => StageState::Unstaged,
+        };
+    }
+    Ok(())
 }
 
 fn hash_field(hasher: &mut Sha256, value: &[u8]) {
@@ -291,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_staged_and_unstaged_changes() {
+    fn collects_all_changes_and_annotates_partial_state() {
         let (_dir, repo) = temp_repo();
         write(&repo, "a.txt", "base\n");
         commit_all(&repo);
@@ -303,39 +340,10 @@ mod tests {
         write(&repo, "a.txt", "unstaged\n");
         write(&repo, "new.txt", "untracked\n");
 
-        let staged = collect_diff_for(&repo, DiffView::Staged).unwrap();
-        assert_eq!(staged.len(), 1);
-        assert_eq!(staged[0].path, "a.txt");
-        assert!(
-            staged[0].hunks[0]
-                .lines
-                .iter()
-                .any(|line| line.origin == '+' && line.content == "staged")
-        );
-
-        let unstaged = collect_diff_for(&repo, DiffView::Unstaged).unwrap();
-        assert_eq!(unstaged.len(), 2);
-        let a = unstaged.iter().find(|file| file.path == "a.txt").unwrap();
-        assert!(
-            a.hunks[0]
-                .lines
-                .iter()
-                .any(|line| line.origin == '-' && line.content == "staged")
-        );
-        assert!(
-            a.hunks[0]
-                .lines
-                .iter()
-                .any(|line| line.origin == '+' && line.content == "unstaged")
-        );
-        assert!(
-            unstaged
-                .iter()
-                .any(|file| file.path == "new.txt" && matches!(file.status, FileStatus::Untracked))
-        );
-
-        let all = collect_diff_for(&repo, DiffView::All).unwrap();
+        let all = collect_diff(&repo).unwrap();
+        assert_eq!(all.len(), 2);
         let a = all.iter().find(|file| file.path == "a.txt").unwrap();
+        assert_eq!(a.stage, StageState::Partial);
         assert!(
             a.hunks[0]
                 .lines
@@ -347,6 +355,100 @@ mod tests {
                 .lines
                 .iter()
                 .any(|line| line.origin == '+' && line.content == "unstaged")
+        );
+        let new = all.iter().find(|file| file.path == "new.txt").unwrap();
+        assert_eq!(new.status, FileStatus::Untracked);
+        assert_eq!(new.stage, StageState::Unstaged);
+    }
+
+    #[test]
+    fn stages_modified_and_untracked_files() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "base\n");
+        commit_all(&repo);
+        write(&repo, "a.txt", "modified\n");
+        write(&repo, "new.txt", "new\n");
+
+        let files = collect_diff(&repo).unwrap();
+        stage_file(
+            &repo,
+            files.iter().find(|file| file.path == "a.txt").unwrap(),
+        )
+        .unwrap();
+        stage_file(
+            &repo,
+            files.iter().find(|file| file.path == "new.txt").unwrap(),
+        )
+        .unwrap();
+
+        let staged = collect_diff(&repo).unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(staged.iter().all(|file| file.stage == StageState::Staged));
+        assert!(
+            staged
+                .iter()
+                .any(|file| file.path == "new.txt" && file.status == FileStatus::Added)
+        );
+    }
+
+    #[test]
+    fn stages_deleted_and_renamed_files() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "deleted.txt", "delete me\n");
+        write(&repo, "old.txt", "rename me with enough content\n");
+        commit_all(&repo);
+        let workdir = repo.workdir().unwrap();
+        fs::remove_file(workdir.join("deleted.txt")).unwrap();
+        fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
+
+        let files = collect_diff(&repo).unwrap();
+        for file in &files {
+            stage_file(&repo, file).unwrap();
+        }
+
+        let staged = collect_diff(&repo).unwrap();
+        assert!(staged.iter().all(|file| file.stage == StageState::Staged));
+        assert!(
+            staged
+                .iter()
+                .any(|file| file.path == "deleted.txt" && file.status == FileStatus::Deleted)
+        );
+        assert!(staged.iter().any(|file| {
+            file.path == "new.txt"
+                && file.old_path.as_deref() == Some("old.txt")
+                && file.status == FileStatus::Renamed
+        }));
+    }
+
+    #[test]
+    fn unstages_modified_added_deleted_and_renamed_files() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "modified.txt", "base\n");
+        write(&repo, "deleted.txt", "delete me\n");
+        write(&repo, "old.txt", "rename me with enough content\n");
+        commit_all(&repo);
+
+        write(&repo, "modified.txt", "changed\n");
+        write(&repo, "added.txt", "new\n");
+        let workdir = repo.workdir().unwrap();
+        fs::remove_file(workdir.join("deleted.txt")).unwrap();
+        fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
+
+        for file in &collect_diff(&repo).unwrap() {
+            stage_file(&repo, file).unwrap();
+        }
+        let staged = collect_diff(&repo).unwrap();
+        assert!(staged.iter().all(|file| file.stage == StageState::Staged));
+
+        for file in &staged {
+            unstage_file(&repo, file).unwrap();
+        }
+        let unstaged = collect_diff(&repo).unwrap();
+        assert_eq!(unstaged.len(), 4);
+        assert!(
+            unstaged
+                .iter()
+                .all(|file| file.stage == StageState::Unstaged)
         );
     }
 

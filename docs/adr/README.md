@@ -18,6 +18,8 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0011: index 状態で diff の表示を切り替える](0011-filter-diff-display-by-index-state.md)
 - [ADR 0012: file diff hash で viewed 状態を永続化する](0012-persist-viewed-files-by-diff-hash.md)
 - [ADR 0013: file tree sidebar から diff を移動する](0013-navigate-diff-with-file-tree-sidebar.md)
+- [ADR 0014: file 単位の stage 操作を復活させる](0014-restore-file-staging.md)
+- [ADR 0015: diff mode を廃止して stage toggle と viewed を使う](0015-use-stage-toggle-without-diff-modes.md)
 
 ## 状態
 

@@ -169,6 +169,14 @@ impl Store {
         self.save()
     }
 
+    pub fn set_viewed_many(
+        &mut self,
+        files: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<()> {
+        self.viewed_files.extend(files);
+        self.save()
+    }
+
     pub fn clear_viewed(&mut self, path: &str) -> Result<()> {
         self.viewed_files.remove(path);
         self.save()

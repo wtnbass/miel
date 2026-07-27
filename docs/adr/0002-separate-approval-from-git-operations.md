@@ -3,7 +3,7 @@
 - 状態: Accepted
 - 決定日: 2026-07-22
 
-TUI 内に stage と unstage の操作を残す前提は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) が置き換えた。
+TUI 内の index 操作は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) で一度削除し、[ADR 0014](0014-restore-file-staging.md) で file 単位の stage だけを復活させた。
 Approve と git 操作を分離する決定は引き続き有効である。
 
 ## 背景
