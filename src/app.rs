@@ -13,7 +13,7 @@ use crate::file_tree::{FileTree, compare_paths};
 use crate::git::{self, FileDiff, StageState};
 use crate::highlight::{FileHighlight, Highlighter};
 use crate::review::{self, Entry};
-use crate::runtime::Runtime;
+use crate::runtime::{CompletionReport, Runtime};
 use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,8 @@ pub struct App {
     pub should_quit: bool,
     pub show_help: bool,
     pub help_scroll: usize,
+    pub show_agent_report: bool,
+    pub agent_report_scroll: usize,
     pub kitty_protocol: bool,
     // Approve と outdated 判定の対象。
     all_files: Vec<FileDiff>,
@@ -128,6 +130,7 @@ pub struct App {
     pub confirm: Option<Confirm>,
     pub fs_changed: bool,
     pub agent_done: bool,
+    pub agent_report: Option<CompletionReport>,
     pub pending_editor: Option<(String, PathBuf, u32)>,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
@@ -163,6 +166,8 @@ impl App {
             should_quit: false,
             show_help: false,
             help_scroll: 0,
+            show_agent_report: false,
+            agent_report_scroll: 0,
             kitty_protocol,
             all_files: Vec::new(),
             files: Vec::new(),
@@ -179,6 +184,7 @@ impl App {
             confirm: None,
             fs_changed: false,
             agent_done: false,
+            agent_report: None,
             pending_editor: None,
             sidebar_visible: false,
             sidebar_width: 0,
@@ -269,6 +275,10 @@ impl App {
             self.handle_help_key(key);
             return;
         }
+        if self.show_agent_report {
+            self.handle_agent_report_key(key);
+            return;
+        }
         if self.pending_window {
             self.pending_window = false;
             match key.code {
@@ -301,6 +311,11 @@ impl App {
         }
         if key.code == KeyCode::Char('Z') {
             self.mark_staged_files_viewed();
+            return;
+        }
+        if key.code == KeyCode::Char('m') && self.agent_report.is_some() {
+            self.show_agent_report = true;
+            self.agent_report_scroll = 0;
             return;
         }
         if self.focus == Pane::Tree {
@@ -446,6 +461,22 @@ impl App {
         }
     }
 
+    fn handle_agent_report_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('m') | KeyCode::Esc => {
+                self.show_agent_report = false;
+                self.agent_report_scroll = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.agent_report_scroll = self.agent_report_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.agent_report_scroll = self.agent_report_scroll.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_input_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -520,6 +551,18 @@ impl App {
                 }
                 MouseEventKind::ScrollUp => {
                     self.help_scroll = self.help_scroll.saturating_sub(3);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.show_agent_report {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    self.agent_report_scroll = self.agent_report_scroll.saturating_add(3);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.agent_report_scroll = self.agent_report_scroll.saturating_sub(3);
                 }
                 _ => {}
             }
@@ -1046,6 +1089,7 @@ impl App {
                 self.status_message = None;
                 self.fs_changed = false;
                 self.agent_done = false;
+                self.show_agent_report = false;
                 self.sync_session();
                 self.set_all_files(files);
                 let _ = self.runtime.clear_done();
@@ -1256,9 +1300,16 @@ impl App {
     }
 
     pub fn poll_agent_done(&mut self) {
-        if self.runtime.is_done() {
-            self.fs_changed = true;
-            self.agent_done = true;
+        match self.runtime.read_completion() {
+            Ok(Some(report)) => {
+                self.fs_changed = true;
+                self.agent_done = true;
+                self.agent_report = Some(report);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.status_message = Some(format!("agent report read failed: {err}"));
+            }
         }
     }
 
@@ -1268,6 +1319,7 @@ impl App {
         let submittable =
             |c: &&Comment| matches!(c.status, CommentStatus::Open | CommentStatus::Outdated);
         let to_entry = |c: &Comment, lines: Option<(u32, u32)>| Entry {
+            id: c.id,
             path: c.path.clone(),
             lines,
             snippet: match &c.anchor {
@@ -2549,15 +2601,33 @@ mod tests {
         app.poll_agent_done();
         assert!(app.fs_changed);
         assert!(app.agent_done);
+        assert_eq!(app.agent_report.as_ref().unwrap().generation, 1);
         app.status_message = Some("notice".into());
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         assert!(app.status_message.is_none());
         assert!(app.agent_done);
 
         app.reload();
-        assert!(!app.runtime.is_done());
+        assert!(app.runtime.read_completion().unwrap().is_none());
         assert!(!app.fs_changed);
         assert!(!app.agent_done);
+        assert_eq!(app.agent_report.as_ref().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn m_opens_and_closes_latest_agent_report() {
+        let (_dir, mut app) = app();
+        std::fs::create_dir_all(app.runtime.done_path().parent().unwrap()).unwrap();
+        std::fs::write(app.runtime.done_path(), "1").unwrap();
+        app.poll_agent_done();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.show_agent_report);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.agent_report_scroll, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.show_agent_report);
+        assert_eq!(app.agent_report_scroll, 0);
     }
 
     #[test]

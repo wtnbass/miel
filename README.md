@@ -71,8 +71,8 @@ Run `miel` anywhere inside a git repository to open the TUI. Agent-facing comman
 | --- | --- |
 | `miel review` | print the latest submitted review |
 | `miel wait` | return the latest unfinished event, or wait for the next event (`--timeout SECONDS` is optional) |
-| `miel done` | complete the active review event and report whether another event is available |
-| `miel done --wait` | complete the active review event and wait for the next event |
+| `miel done [--message MESSAGE]` | complete the active review event, optionally reporting changes and verification |
+| `miel done [--message MESSAGE] --wait` | complete the active review event and wait for the next event |
 | `miel skill claude [--user] [--force]` | generate `.claude/skills/miel/SKILL.md` (or `~/.claude/skills/miel/SKILL.md` with `--user`) |
 | `miel skill codex [--user] [--force]` | generate `.codex/skills/miel/SKILL.md` (or `~/.codex/skills/miel/SKILL.md` with `--user`) |
 
@@ -84,6 +84,7 @@ Run `miel` anywhere inside a git repository to open the TUI. Agent-facing comman
 
 Generated review headings, status markers, history notes, and instructions are in English.
 Comment bodies are preserved in the language entered by the reviewer.
+Each comment heading includes a stable `{#comment-N}` identifier. Agents can cite these identifiers in `miel done --message`, for example `miel done --message "Fixed comment #3; cargo test passed." --wait`.
 
 The mailbox is latest-wins. A review submitted before `miel wait` is returned immediately, and multiple unclaimed reviews collapse to the newest cumulative review. An active review is redelivered until `miel done` or `miel done --wait` completes it. Only one agent may wait in a repository at a time.
 
@@ -113,6 +114,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `r` | reload diff |
 | `S` | submit review and wake `miel wait` |
 | `A` | approve current changes without committing |
+| `m` | show the latest agent completion report |
 | `q` | quit (comments are saved; restart to resume) |
 | `?` | help |
 
@@ -138,7 +140,7 @@ miel keeps each canonical repository path in a distinct directory under `$XDG_ST
     generation-N/     # unapproved state and review history preserved on HEAD change
 ```
 
-Agent-writable state lives under the system temporary directory: `agent.json` stores the active/completed cursor, `waiter.lock` enforces the single-agent rule, and `agent.done` notifies the TUI. The done marker is removed on reload or the next event.
+Agent-writable state lives under the system temporary directory: `agent.json` stores the active/completed cursor, `waiter.lock` enforces the single-agent rule, and `agent.done` contains the latest completion report as JSON. The report includes its generation, session, round, and optional message. The file is removed on reload or the next event; the running TUI retains the latest report in memory so it remains available with `m` after reload.
 
 ## Terminal requirements
 

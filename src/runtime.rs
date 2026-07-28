@@ -28,6 +28,17 @@ struct AgentCursor {
     session_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CompletionReport {
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 struct WaiterGuard {
     path: PathBuf,
     _file: File,
@@ -150,8 +161,28 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn is_done(&self) -> bool {
-        self.done_path().exists()
+    pub fn read_completion(&self) -> Result<Option<CompletionReport>> {
+        let bytes = match fs::read(self.done_path()) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(report) => Ok(Some(report)),
+            Err(_) => {
+                // 0.1.0 の agent.done は generation だけを保存していた。
+                let generation = String::from_utf8(bytes)?
+                    .trim()
+                    .parse()
+                    .context("invalid agent completion report")?;
+                Ok(Some(CompletionReport {
+                    generation,
+                    session_id: None,
+                    round: None,
+                    message: None,
+                }))
+            }
+        }
     }
     pub fn clear_done(&self) -> Result<()> {
         match fs::remove_file(self.done_path()) {
@@ -243,12 +274,16 @@ impl Runtime {
         }
     }
 
-    pub fn complete_active_review_and_wait(&self, timeout: Option<Duration>) -> Result<String> {
-        self.complete_active_review()?;
+    pub fn complete_active_review_and_wait(
+        &self,
+        message: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
+        self.complete_active_review(message)?;
         self.wait_for_event(timeout)
     }
 
-    pub fn complete_active_review(&self) -> Result<&'static str> {
+    pub fn complete_active_review(&self, message: Option<&str>) -> Result<&'static str> {
         let mut cursor = self.read_cursor()?;
         let active = cursor
             .active
@@ -257,7 +292,13 @@ impl Runtime {
         cursor.completed_generation = Some(active.metadata.generation);
         self.save_cursor(&cursor)?;
         fs::create_dir_all(&self.signal_dir)?;
-        fs::write(self.done_path(), active.metadata.generation.to_string())?;
+        let report = CompletionReport {
+            generation: active.metadata.generation,
+            session_id: active.metadata.session_id,
+            round: active.metadata.round,
+            message: message.map(str::to_string),
+        };
+        atomic_write(&self.done_path(), &serde_json::to_vec_pretty(&report)?)?;
 
         let next_available = self
             .read_event()
@@ -509,7 +550,7 @@ mod tests {
         publish(&runtime, 2, EventKind::Review, Some("session-1"), "two");
         assert_eq!(runtime.wait_for_event(None).unwrap(), "one");
         assert_eq!(
-            runtime.complete_active_review().unwrap(),
+            runtime.complete_active_review(None).unwrap(),
             "next event available"
         );
         assert_eq!(runtime.wait_for_event(None).unwrap(), "two");
@@ -528,7 +569,7 @@ mod tests {
         let (_state, _repo, runtime) = runtime();
         publish(&runtime, 1, EventKind::Review, Some("session-1"), "one");
         runtime.wait_for_event(None).unwrap();
-        runtime.complete_active_review().unwrap();
+        runtime.complete_active_review(None).unwrap();
         let result = runtime.wait_for_event(Some(Duration::from_millis(120)));
         assert!(result.unwrap_err().to_string().contains("timed out"));
     }
@@ -542,11 +583,11 @@ mod tests {
         let waiter = runtime.clone();
         let handle = thread::spawn(move || {
             waiter
-                .complete_active_review_and_wait(Some(Duration::from_secs(2)))
+                .complete_active_review_and_wait(None, Some(Duration::from_secs(2)))
                 .unwrap()
         });
         thread::sleep(Duration::from_millis(150));
-        assert!(runtime.is_done());
+        assert!(runtime.read_completion().unwrap().is_some());
         publish(&runtime, 2, EventKind::Review, Some("session-1"), "two");
         assert_eq!(handle.join().unwrap(), "two");
     }
@@ -565,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .complete_active_review_and_wait(Some(Duration::from_millis(100)))
+                .complete_active_review_and_wait(None, Some(Duration::from_millis(100)))
                 .unwrap(),
             "approved"
         );
@@ -581,16 +622,55 @@ mod tests {
     #[test]
     fn done_completes_active_review_and_creates_marker() {
         let (_state, _repo, runtime) = runtime();
-        assert!(runtime.complete_active_review().is_err());
+        assert!(runtime.complete_active_review(None).is_err());
         publish(&runtime, 1, EventKind::Review, Some("session-1"), "one");
         runtime.wait_for_event(None).unwrap();
         assert_eq!(
-            runtime.complete_active_review().unwrap(),
+            runtime.complete_active_review(None).unwrap(),
             "waiting for next event"
         );
-        assert!(runtime.is_done());
+        assert!(runtime.read_completion().unwrap().is_some());
+        assert_eq!(
+            runtime.read_completion().unwrap(),
+            Some(CompletionReport {
+                generation: 1,
+                session_id: Some("session-1".into()),
+                round: Some(1),
+                message: None,
+            })
+        );
         runtime.clear_done().unwrap();
-        assert!(!runtime.is_done());
+        assert!(runtime.read_completion().unwrap().is_none());
+    }
+
+    #[test]
+    fn done_saves_message_and_reads_legacy_marker() {
+        let (_state, _repo, runtime) = runtime();
+        publish(&runtime, 3, EventKind::Review, Some("session-1"), "one");
+        runtime.wait_for_event(None).unwrap();
+        runtime
+            .complete_active_review(Some("Fixed #1. Tests passed."))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .read_completion()
+                .unwrap()
+                .unwrap()
+                .message
+                .as_deref(),
+            Some("Fixed #1. Tests passed.")
+        );
+
+        fs::write(runtime.done_path(), "42").unwrap();
+        assert_eq!(
+            runtime.read_completion().unwrap(),
+            Some(CompletionReport {
+                generation: 42,
+                session_id: None,
+                round: None,
+                message: None,
+            })
+        );
     }
 
     #[test]
@@ -598,7 +678,7 @@ mod tests {
         let (_state, _repo, runtime) = runtime();
         publish(&runtime, 1, EventKind::Review, Some("session-1"), "one");
         runtime.wait_for_event(None).unwrap();
-        runtime.complete_active_review().unwrap();
+        runtime.complete_active_review(None).unwrap();
         publish(
             &runtime,
             2,
@@ -618,7 +698,7 @@ mod tests {
             publish(&runtime, 2, kind, Some("session-1"), "terminal");
             assert_eq!(runtime.wait_for_event(None).unwrap(), "review");
             assert_eq!(
-                runtime.complete_active_review().unwrap(),
+                runtime.complete_active_review(None).unwrap(),
                 "next event available"
             );
             assert_eq!(runtime.wait_for_event(None).unwrap(), "terminal");

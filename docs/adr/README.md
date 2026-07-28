@@ -20,6 +20,7 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0013: file tree sidebar から diff を移動する](0013-navigate-diff-with-file-tree-sidebar.md)
 - [ADR 0014: file 単位の stage 操作を復活させる](0014-restore-file-staging.md)
 - [ADR 0015: diff mode を廃止して stage toggle と viewed を使う](0015-use-stage-toggle-without-diff-modes.md)
+- [ADR 0016: comment ID と完了報告でレビュー対応を結び付ける](0016-link-comments-and-agent-completion-reports.md)
 
 ## 状態
 

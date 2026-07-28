@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use clap::{Parser, Subcommand, ValueEnum};
 use notify::{RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
@@ -27,13 +28,58 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 use app::App;
 
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Subcommand)]
+enum CliCommand {
+    /// Print the latest submitted review.
+    Review,
+    /// Complete the active review event.
+    Done {
+        /// Report the changes made and verification performed.
+        #[arg(long)]
+        message: Option<String>,
+        /// Wait for the next event after completing this review.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Wait for the next unfinished event.
+    Wait {
+        /// Stop waiting after this many seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
+    /// Install a miel review-loop skill.
+    Skill {
+        #[arg(value_enum)]
+        target: SkillTarget,
+        /// Install into the user-level agent configuration.
+        #[arg(long)]
+        user: bool,
+        /// Replace an existing skill with different content.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SkillTarget {
+    Claude,
+    Codex,
+}
+
 fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
     // TUI 初期化前に読むことで、リポジトリ外などのエラーを画面を汚さず表示する
     let repo = git::open()?;
     let runtime = runtime::Runtime::discover(&repo)?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
-        return run_command(&args, &runtime, &repo);
+    if let Some(command) = cli.command {
+        return run_command(command, &runtime, &repo);
     }
     let workdir = repo
         .workdir()
@@ -126,49 +172,45 @@ fn fs_event_may_change_worktree(event: &notify::Event) -> bool {
 }
 
 fn run_command(
-    args: &[String],
+    command: CliCommand,
     runtime: &runtime::Runtime,
     repo: &git2::Repository,
 ) -> anyhow::Result<()> {
-    match args {
-        [command] if command == "review" => print!("{}", runtime.read_review()?),
-        [command] if command == "done" => println!("{}", runtime.complete_active_review()?),
-        [command, flag] if command == "done" && flag == "--wait" => {
-            print!("{}", runtime.complete_active_review_and_wait(None)?)
+    match command {
+        CliCommand::Review => print!("{}", runtime.read_review()?),
+        CliCommand::Done { message, wait } => {
+            if wait {
+                print!(
+                    "{}",
+                    runtime.complete_active_review_and_wait(message.as_deref(), None)?
+                )
+            } else {
+                println!("{}", runtime.complete_active_review(message.as_deref())?)
+            }
         }
-        [command] if command == "wait" => print!("{}", runtime.wait_for_event(None)?),
-        [command, flag, seconds] if command == "wait" && flag == "--timeout" => {
-            let seconds: u64 = seconds
-                .parse()
-                .map_err(|_| anyhow::anyhow!("timeout must be an integer number of seconds"))?;
+        CliCommand::Wait { timeout } => {
             print!(
                 "{}",
-                runtime.wait_for_event(Some(Duration::from_secs(seconds)))?
+                runtime.wait_for_event(timeout.map(Duration::from_secs))?
             );
         }
-        [command, target, flags @ ..] if command == "skill" => {
-            let mut scope = skill::SkillScope::Project;
-            let mut force = false;
-            for flag in flags {
-                match flag.as_str() {
-                    "--user" => scope = skill::SkillScope::User,
-                    "--force" => force = true,
-                    _ => {
-                        anyhow::bail!("unknown flag {flag:?} for skill; expected --user or --force")
-                    }
-                }
-            }
-            let path = skill::install(repo, skill::SkillTarget::parse(target)?, scope, force)?;
+        CliCommand::Skill {
+            target,
+            user,
+            force,
+        } => {
+            let target = match target {
+                SkillTarget::Claude => skill::SkillTarget::Claude,
+                SkillTarget::Codex => skill::SkillTarget::Codex,
+            };
+            let scope = if user {
+                skill::SkillScope::User
+            } else {
+                skill::SkillScope::Project
+            };
+            let path = skill::install(repo, target, scope, force)?;
             println!("{}", path.display());
         }
-        [flag] if flag == "-h" || flag == "--help" => {
-            println!(
-                "miel [review | done [--wait] | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
-            );
-        }
-        _ => anyhow::bail!(
-            "usage: miel [review | done [--wait] | wait [--timeout SECONDS] | skill claude|codex [--user] [--force]]"
-        ),
     }
     Ok(())
 }
@@ -210,10 +252,11 @@ fn suspend_for_editor(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
 
-    use super::fs_event_may_change_worktree;
+    use super::{Cli, CliCommand, SkillTarget, fs_event_may_change_worktree};
 
     #[test]
     fn fs_watcher_ignores_non_mutating_access() {
@@ -231,5 +274,60 @@ mod tests {
         ] {
             assert!(fs_event_may_change_worktree(&Event::new(kind)));
         }
+    }
+
+    #[test]
+    fn clap_parses_done_message_and_wait_in_either_order() {
+        for args in [
+            vec![
+                "miel",
+                "done",
+                "--message",
+                "Fixed #1; cargo test passed.",
+                "--wait",
+            ],
+            vec![
+                "miel",
+                "done",
+                "--wait",
+                "--message",
+                "Fixed #1; cargo test passed.",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(CliCommand::Done {
+                    message: Some(ref message),
+                    wait: true,
+                }) if message == "Fixed #1; cargo test passed."
+            ));
+        }
+    }
+
+    #[test]
+    fn clap_rejects_invalid_done_arguments() {
+        assert!(Cli::try_parse_from(["miel", "done", "--message"]).is_err());
+        assert!(Cli::try_parse_from(["miel", "done", "--message", "--wait"]).is_err());
+        assert!(Cli::try_parse_from(["miel", "done", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn clap_parses_wait_timeout_and_skill_flags() {
+        let cli = Cli::try_parse_from(["miel", "wait", "--timeout", "30"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Wait { timeout: Some(30) })
+        ));
+
+        let cli = Cli::try_parse_from(["miel", "skill", "codex", "--user", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Skill {
+                target: SkillTarget::Codex,
+                user: true,
+                force: true,
+            })
+        ));
     }
 }

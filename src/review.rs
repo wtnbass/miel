@@ -5,6 +5,7 @@ use anyhow::Result;
 
 // レビューファイルの 1 コメント分。並び順は呼び出し側 (app) が決める
 pub struct Entry {
+    pub id: u64,
     pub path: String,
     // マッチした行範囲 (new 側優先の行番号)。ファイル単位コメントや outdated では None
     pub lines: Option<(u32, u32)>,
@@ -66,6 +67,7 @@ fn render(
         if let Some(from) = entry.carried_from {
             heading.push_str(&format!(" — carried over from round {from}"));
         }
+        heading.push_str(&format!(" {{#comment-{}}}", entry.id));
         out.push_str(&format!("\n{heading}\n"));
 
         if let Some(snippet) = &entry.snippet {
@@ -116,6 +118,7 @@ mod tests {
 
     fn entry(path: &str, body: &str) -> Entry {
         Entry {
+            id: 7,
             path: path.into(),
             lines: Some((42, 43)),
             snippet: Some(vec!["+foo".into(), "+bar".into()]),
@@ -133,7 +136,7 @@ mod tests {
             "---\nmiel-event: review\nsession: session-1\ngeneration: 9\nround: 2\n---\n\n# Review (round 2)\n"
         ));
         assert!(text.contains("\n## src/a.rs\n"));
-        assert!(text.contains("\n### src/a.rs:42-43\n"));
+        assert!(text.contains("\n### src/a.rs:42-43 {#comment-7}\n"));
         assert!(text.contains("```diff\n+foo\n+bar\n```"));
         assert!(text.contains("> fix this\n> and that\n"));
         assert!(!text.contains("Previous review rounds"));
@@ -143,6 +146,7 @@ mod tests {
     #[test]
     fn renders_file_comment_and_markers() {
         let entries = vec![Entry {
+            id: 8,
             path: "src/a.rs".into(),
             lines: None,
             snippet: None,

@@ -68,6 +68,8 @@ resolved は折りたたんで表示し、次の submit で active state から�
 入力欄全体が画面高へ収まらない場合は末尾側を表示し、IME の preedit 位置を画面内に残す。
 
 各 review event には、open と outdated の全コメントを含める。
+各コメントには repository 内で単調増加し、review round と HEAD の変更をまたいで再利用しない安定した ID を割り当てる。
+review event のコメント見出しには `{#comment-N}` として ID を含め、エージェントの完了報告から指摘を参照できるようにする。
 以前のラウンドから残るコメントには、持ち越し元のラウンドを記載する。
 review event の見出し、状態表示、履歴注記、エージェント向け指示は英語で生成する。
 人間が入力したコメント本文は翻訳せず、入力された言語のまま引用する。
@@ -79,8 +81,9 @@ TUI は `review`、`approved`、`cancelled` の Markdown event を発行する�
 待機中は XDG state の repository directory を filesystem notification で監視し、通知が使えない場合と取りこぼし対策に限って一秒間隔で確認する。
 `miel review` は skill を使わないエージェントや人間の確認用に最新の review を表示する。
 
-review event を受け取ったエージェントは、修正と検証を終えてから `miel done --wait` を実行する。
-`miel done --wait` は active review の完了を記録し、そのまま次の event まで待機する。
+review event を受け取ったエージェントは、修正と検証を終えてから `miel done --message "<対応内容と検証結果>" --wait` を実行する。
+`miel done` は active review の完了を記録し、`--message` があれば generation、session ID、round とともに完了報告へ保存する。
+`miel done --wait` は完了を記録したまま次の event まで待機する。
 approved と cancelled は terminal event であり、返した時点で完了する。
 
 event は単調増加する generation で識別する。
@@ -112,7 +115,10 @@ repository key はリポジトリ名と path hash を組み合わせ、同名リ
     generation-N/
 ```
 
-エージェントが書き込む cursor、waiter lock、done marker は system temporary directory の `miel/<repository-key>/` に置く。
+エージェントが書き込む cursor、waiter lock、完了報告は system temporary directory の `miel/<repository-key>/` に置く。
+`agent.done` は generation、session ID、round、任意の message を持つ JSON とし、旧形式の generation だけの内容も読み取る。
+完了報告は永続的な review 履歴ではなく、reload または次の event 公開時に削除する。
+起動中の TUI は読み取った最新報告をメモリへ保持し、`m` で reload 後も確認できる。
 これにより、sandbox 内のエージェントが XDG state を直接編集せずに済む。
 
 旧 `.miel/` の状態は、最初の TUI 起動時に XDG state へ移行する。
@@ -133,7 +139,7 @@ backup の保存数または保存期間を制限する prune は未実装であ
 
 ## TUI
 
-実装は Rust、ratatui、git2、syntect を使用する。
+実装は Rust、clap、ratatui、git2、syntect を使用する。
 diff は unified 形式で表示し、syntax highlight と行内差分を強調する。
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
@@ -179,6 +185,7 @@ file click は対象 file の header へ移動して diff に focus する。
 
 ステータスラインの操作結果は、次のキー入力、クリック、ドラッグ、またはマウススクロールで消す。
 working tree の変更検知と agent の作業完了は、reload が成功するまで表示する。
+agent の作業完了通知では `m` から generation、session、round、対応内容と検証結果をモーダル表示する。
 filesystem watcher の access event は非破壊の読み取りを表すため、working tree の変更として扱わない。
 コメント入力、範囲選択、Approve の確認は、対応するモードの間だけ案内を表示する。
 表示優先順位は、確認、外部通知、操作結果、モードの案内、通常時のヒントとする。

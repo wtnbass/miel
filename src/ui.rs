@@ -64,6 +64,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_help {
         draw_help(frame, app);
     }
+    if app.show_agent_report {
+        draw_agent_report(frame, app);
+    }
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -550,8 +553,8 @@ fn comment_header(comment: &Comment, matched: bool) -> Line<'static> {
         CommentStatus::Resolved => "resolved",
     };
     let label = match comment.round {
-        Some(round) => format!("comment ({status} · round {round})"),
-        None => format!("comment ({status})"),
+        Some(round) => format!("comment #{} ({status} · round {round})", comment.id),
+        None => format!("comment #{} ({status})", comment.id),
     };
     let mut spans = vec!["  ● ".fg(theme::ACCENT), label.fg(theme::ACCENT).bold()];
     if !matched {
@@ -570,7 +573,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         };
         Line::from(prompt.fg(theme::MODIFIED))
     } else if app.agent_done {
-        Line::from(" agent done — press r to reload ".fg(theme::MODIFIED))
+        Line::from(" agent done — m report · r reload ".fg(theme::MODIFIED))
     } else if app.fs_changed {
         Line::from(" changes detected — press r to reload ".fg(theme::MODIFIED))
     } else if let Some(message) = &app.status_message {
@@ -657,6 +660,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("d", "delete comment"),
         help_entry("S", "submit review"),
         help_entry("A", "approve current changes"),
+        help_entry("m", "show latest agent report"),
         Line::default(),
         Line::from("Files").fg(theme::ACCENT).bold(),
         help_entry("e", "open in $EDITOR"),
@@ -691,6 +695,53 @@ fn draw_help(frame: &mut Frame, app: &mut App) {
     );
 }
 
+fn draw_agent_report(frame: &mut Frame, app: &mut App) {
+    let Some(report) = &app.agent_report else {
+        return;
+    };
+    let outer = frame.area();
+    let width = 72.min(outer.width.saturating_sub(2));
+    let wrap_width = width.saturating_sub(4) as usize;
+    let mut lines = vec![
+        Line::from(vec![
+            "Generation ".dim(),
+            report.generation.to_string().bold(),
+        ]),
+        Line::from(vec![
+            "Session ".dim(),
+            report.session_id.as_deref().unwrap_or("unknown").into(),
+        ]),
+        Line::from(vec![
+            "Round ".dim(),
+            report
+                .round
+                .map(|round| round.to_string())
+                .unwrap_or_else(|| "unknown".into())
+                .into(),
+        ]),
+        Line::default(),
+        Line::from("Message").fg(theme::ACCENT).bold(),
+    ];
+    let message = report.message.as_deref().unwrap_or("No message provided.");
+    lines.extend(wrap_text(message, wrap_width).into_iter().map(Line::from));
+
+    let height = (lines.len() as u16 + 2).min(outer.height.saturating_sub(2));
+    let area = centered(outer, width, height);
+    let content_height = height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(content_height);
+    app.agent_report_scroll = app.agent_report_scroll.min(max_scroll);
+    let block = Block::bordered()
+        .title(" agent report ")
+        .title_bottom(" j scroll down · k scroll up · Esc close ");
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((app.agent_report_scroll as u16, 0))
+            .block(block),
+        area,
+    );
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let [area] = Layout::horizontal([Constraint::Length(width)])
         .flex(Flex::Center)
@@ -710,7 +761,7 @@ mod tests {
 
     use super::*;
     use crate::git::{DiffLine, Hunk};
-    use crate::runtime::Runtime;
+    use crate::runtime::{CompletionReport, Runtime};
     use crate::state::{Anchor, Store};
 
     fn text(spans: &[Span<'_>]) -> String {
@@ -1082,5 +1133,29 @@ mod tests {
         assert!(!rendered.iter().any(|line| line.contains("Ctrl+j /")));
         assert!(rendered.iter().any(|line| line.starts_with("Ctrl+j ")));
         assert!(rendered.iter().any(|line| line.starts_with("Ctrl+k ")));
+    }
+
+    #[test]
+    fn agent_report_modal_shows_context_and_message() {
+        let (_dir, mut app) = rendering_app(None);
+        app.agent_report = Some(CompletionReport {
+            generation: 4,
+            session_id: Some("session-1".into()),
+            round: Some(2),
+            message: Some("Fixed comment #7.\ncargo test passed.".into()),
+        });
+        app.show_agent_report = true;
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let rendered = buffer_lines(&terminal).join("\n");
+        assert!(rendered.contains("agent report"));
+        assert!(rendered.contains("Generation 4"));
+        assert!(rendered.contains("Session session-1"));
+        assert!(rendered.contains("Round 2"));
+        assert!(rendered.contains("Fixed comment #7."));
+        assert!(rendered.contains("cargo test passed."));
     }
 }

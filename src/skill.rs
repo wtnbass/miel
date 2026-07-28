@@ -18,14 +18,6 @@ pub enum SkillTarget {
 }
 
 impl SkillTarget {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            _ => bail!("unknown skill target {value:?}; expected claude or codex"),
-        }
-    }
-
     fn relative_path(self) -> &'static str {
         match self {
             Self::Claude => ".claude/skills/miel/SKILL.md",
