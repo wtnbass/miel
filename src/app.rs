@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,122 @@ pub struct InputState {
     pub target_path: String,
     pub target_anchor: Anchor,
     pub buffer: String,
+    // UTF-8 byte offset。常にchar境界を指す。
+    pub cursor: usize,
     pub editing: Option<u64>,
+}
+
+impl InputState {
+    fn new(
+        target_path: String,
+        target_anchor: Anchor,
+        buffer: String,
+        editing: Option<u64>,
+    ) -> Self {
+        let cursor = buffer.len();
+        Self {
+            target_path,
+            target_anchor,
+            buffer,
+            cursor,
+            editing,
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.buffer.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn move_left(&mut self) {
+        if let Some((index, _)) = self.buffer[..self.cursor].char_indices().next_back() {
+            self.cursor = index;
+        }
+    }
+
+    fn move_right(&mut self) {
+        if let Some(ch) = self.buffer[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.buffer[self.cursor..]
+            .find('\n')
+            .map_or(self.buffer.len(), |index| self.cursor + index);
+    }
+
+    fn move_up(&mut self) {
+        let current_start = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        if current_start == 0 {
+            return;
+        }
+        let column = self.buffer[current_start..self.cursor].chars().count();
+        let previous_end = current_start - 1;
+        let previous_start = self.buffer[..previous_end]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        self.cursor = byte_at_char_column(&self.buffer, previous_start, previous_end, column);
+    }
+
+    fn move_down(&mut self) {
+        let current_start = self.buffer[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let Some(relative_end) = self.buffer[self.cursor..].find('\n') else {
+            return;
+        };
+        let column = self.buffer[current_start..self.cursor].chars().count();
+        let next_start = self.cursor + relative_end + 1;
+        let next_end = self.buffer[next_start..]
+            .find('\n')
+            .map_or(self.buffer.len(), |index| next_start + index);
+        self.cursor = byte_at_char_column(&self.buffer, next_start, next_end, column);
+    }
+
+    fn delete_previous(&mut self) {
+        let end = self.cursor;
+        self.move_left();
+        if self.cursor < end {
+            self.buffer.drain(self.cursor..end);
+        }
+    }
+
+    fn delete_next(&mut self) {
+        let start = self.cursor;
+        self.move_right();
+        if self.cursor > start {
+            self.buffer.drain(start..self.cursor);
+            self.cursor = start;
+        }
+    }
+}
+
+fn byte_at_char_column(text: &str, start: usize, end: usize, column: usize) -> usize {
+    text[start..end]
+        .char_indices()
+        .nth(column)
+        .map_or(end, |(index, _)| start + index)
+}
+
+pub enum EditorRequest {
+    File {
+        editor: String,
+        path: PathBuf,
+        line: u32,
+    },
+    Comment {
+        editor: String,
+        file: tempfile::NamedTempFile,
+    },
 }
 
 // y/n を待つ確認。未解決コメントを残したままの Approve は確認する。
@@ -132,7 +248,7 @@ pub struct App {
     pub fs_changed: bool,
     pub agent_done: bool,
     pub agent_report: Option<CompletionReport>,
-    pub pending_editor: Option<(String, PathBuf, u32)>,
+    pub pending_editor: Option<EditorRequest>,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
     pub tree_viewport_height: usize,
@@ -524,12 +640,12 @@ impl App {
         else {
             return;
         };
-        self.input = Some(InputState {
-            target_path: comment.path,
-            target_anchor: comment.anchor,
-            buffer: comment.body,
-            editing: Some(comment.id),
-        });
+        self.input = Some(InputState::new(
+            comment.path,
+            comment.anchor,
+            comment.body,
+            Some(comment.id),
+        ));
     }
 
     fn resolve_comment_from_inbox(&mut self) {
@@ -639,22 +755,33 @@ impl App {
                 self.save_comment();
                 return;
             }
+            KeyCode::Char('e') if alt && !ctrl => {
+                self.open_comment_in_editor();
+                return;
+            }
             _ => {}
         }
         let Some(input) = self.input.as_mut() else {
             return;
         };
         match key.code {
-            KeyCode::Char('j') if ctrl => input.buffer.push('\n'),
-            KeyCode::Char('h') if ctrl => {
-                input.buffer.pop();
-            }
-            KeyCode::Enter if ctrl && !shift && !alt => input.buffer.push('\n'),
-            KeyCode::Backspace => {
-                input.buffer.pop();
-            }
-            KeyCode::Tab => input.buffer.push_str("    "),
-            KeyCode::Char(c) if !ctrl && !alt => input.buffer.push(c),
+            KeyCode::Char('j') if ctrl => input.insert("\n"),
+            KeyCode::Char('h') if ctrl => input.delete_previous(),
+            KeyCode::Char('b') if ctrl => input.move_left(),
+            KeyCode::Char('f') if ctrl => input.move_right(),
+            KeyCode::Char('a') if ctrl => input.move_home(),
+            KeyCode::Char('e') if ctrl => input.move_end(),
+            KeyCode::Enter if ctrl && !shift && !alt => input.insert("\n"),
+            KeyCode::Left => input.move_left(),
+            KeyCode::Right => input.move_right(),
+            KeyCode::Up => input.move_up(),
+            KeyCode::Down => input.move_down(),
+            KeyCode::Home => input.move_home(),
+            KeyCode::End => input.move_end(),
+            KeyCode::Backspace => input.delete_previous(),
+            KeyCode::Delete => input.delete_next(),
+            KeyCode::Tab => input.insert("    "),
+            KeyCode::Char(c) if !ctrl && !alt => input.insert(&c.to_string()),
             _ => {}
         }
     }
@@ -921,7 +1048,44 @@ impl App {
             }
             _ => 1,
         };
-        self.pending_editor = Some((editor, self.workdir.join(&file.path), line));
+        self.pending_editor = Some(EditorRequest::File {
+            editor,
+            path: self.workdir.join(&file.path),
+            line,
+        });
+    }
+
+    fn open_comment_in_editor(&mut self) {
+        let Some(input) = self.input.as_ref() else {
+            return;
+        };
+        let Ok(editor) = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")) else {
+            self.status_message = Some("$VISUAL / $EDITOR is not set".into());
+            return;
+        };
+        let mut file = match tempfile::Builder::new()
+            .prefix("miel-comment-")
+            .suffix(".md")
+            .tempfile()
+        {
+            Ok(file) => file,
+            Err(err) => {
+                self.status_message = Some(format!("temporary comment file failed: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = file.write_all(input.buffer.as_bytes()) {
+            self.status_message = Some(format!("temporary comment file failed: {err}"));
+            return;
+        }
+        self.pending_editor = Some(EditorRequest::Comment { editor, file });
+    }
+
+    pub fn apply_comment_editor(&mut self, buffer: String) {
+        if let Some(input) = self.input.as_mut() {
+            input.buffer = buffer;
+            input.cursor = input.buffer.len();
+        }
     }
 
     pub fn ensure_highlight(&mut self, file: usize) {
@@ -958,12 +1122,12 @@ impl App {
                     self.status_message = Some("resolved — press x to reopen".into());
                     return;
                 }
-                self.input = Some(InputState {
-                    target_path: c.path.clone(),
-                    target_anchor: c.anchor.clone(),
-                    buffer: c.body.clone(),
-                    editing: Some(c.id),
-                });
+                self.input = Some(InputState::new(
+                    c.path.clone(),
+                    c.anchor.clone(),
+                    c.body.clone(),
+                    Some(c.id),
+                ));
                 // 編集中は元のコメント行を隠し、入力欄だけを見せる
                 self.refresh_rows();
             }
@@ -974,12 +1138,12 @@ impl App {
                     None => (self.cursor, self.cursor),
                 };
                 if let Some((path, snippet, line)) = self.snippet_for_range(start, end) {
-                    self.input = Some(InputState {
-                        target_path: path,
-                        target_anchor: Anchor::Lines { snippet, line },
-                        buffer: String::new(),
-                        editing: None,
-                    });
+                    self.input = Some(InputState::new(
+                        path,
+                        Anchor::Lines { snippet, line },
+                        String::new(),
+                        None,
+                    ));
                 }
             }
             _ => {}
@@ -1001,12 +1165,12 @@ impl App {
         {
             self.cursor = pos;
         }
-        self.input = Some(InputState {
-            target_path: self.files[file].path.clone(),
-            target_anchor: Anchor::File,
-            buffer: String::new(),
-            editing: None,
-        });
+        self.input = Some(InputState::new(
+            self.files[file].path.clone(),
+            Anchor::File,
+            String::new(),
+            None,
+        ));
     }
 
     // 範囲内の diff 行のうち、カーソル行と同じファイルのものだけをスニペットにする
@@ -2570,6 +2734,54 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
 
         assert_eq!(app.input.as_ref().unwrap().buffer, "あ");
+    }
+
+    #[test]
+    fn comment_input_edits_at_cursor_without_breaking_utf8() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        for character in ['a', 'あ', 'c'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('い'), KeyModifiers::NONE));
+
+        let input = app.input.as_ref().unwrap();
+        assert_eq!(input.buffer, "aいc");
+        assert_eq!(input.cursor, "aい".len());
+
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.input.as_ref().unwrap().buffer, "ac");
+    }
+
+    #[test]
+    fn comment_input_moves_between_logical_lines() {
+        let mut input = InputState::new("a".into(), Anchor::File, "abc\nあい\nxy".into(), None);
+        input.move_up();
+        assert_eq!(input.cursor, "abc\nあい".len());
+        input.move_up();
+        assert_eq!(input.cursor, 2);
+        input.move_down();
+        assert_eq!(input.cursor, "abc\nあい".len());
+        input.move_end();
+        assert_eq!(input.cursor, "abc\nあい".len());
+    }
+
+    #[test]
+    fn comment_editor_result_replaces_input_and_moves_cursor_to_end() {
+        let (_dir, mut app) = app();
+        app.move_cursor(1);
+        app.open_comment_input();
+        app.apply_comment_editor("外部\neditor".into());
+
+        let input = app.input.as_ref().unwrap();
+        assert_eq!(input.buffer, "外部\neditor");
+        assert_eq!(input.cursor, input.buffer.len());
     }
 
     #[test]

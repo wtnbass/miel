@@ -480,7 +480,9 @@ fn input_visual(
     width: u16,
     enhanced_keyboard: bool,
 ) -> (Vec<Line<'static>>, usize, usize) {
-    let body = wrap_text(&input.buffer, comment_content_width(width as usize));
+    let content_width = comment_content_width(width as usize);
+    let body = wrap_text(&input.buffer, content_width);
+    let before_cursor = wrap_text(&input.buffer[..input.cursor], content_width);
     let mut lines = Vec::with_capacity(body.len() + 2);
     let header = usize::from(input.editing.is_none());
     if header == 1 {
@@ -495,14 +497,15 @@ fn input_visual(
     );
     lines.push(
         Line::from(format!(
-            "    Enter save · {} newline · Ctrl+h delete · Esc cancel",
+            "    Enter save · {} newline · Alt+e $EDITOR · Esc cancel",
             newline_key_hint(enhanced_keyboard)
         ))
         .dim(),
     );
 
-    let cursor_row = header + body.len() - 1;
-    let cursor_col = COMMENT_PREFIX_WIDTH + Line::from(body.last().unwrap().as_str()).width();
+    let cursor_row = header + before_cursor.len() - 1;
+    let cursor_col =
+        COMMENT_PREFIX_WIDTH + Line::from(before_cursor.last().unwrap().as_str()).width();
     (lines, cursor_row, cursor_col)
 }
 
@@ -727,7 +730,7 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(format!(" {message} ").fg(theme::MODIFIED))
     } else if app.input.is_some() {
         Line::from(format!(
-            " Enter save · {} newline · Ctrl+h delete · Esc cancel ",
+            " Enter save · {} newline · Alt+e editor · Esc cancel ",
             newline_key_hint(app.kitty_protocol)
         ))
         .dim()
@@ -812,6 +815,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("C", "file-level comment"),
         help_entry("x", "resolve or reopen comment"),
         help_entry("d", "delete comment"),
+        help_entry("Alt+e", "edit active comment in $EDITOR"),
         help_entry("S", "submit review"),
         help_entry("A", "approve current changes"),
         help_entry("O", "open comment inbox"),
@@ -993,6 +997,7 @@ mod tests {
             target_path: "a".into(),
             target_anchor: crate::state::Anchor::File,
             buffer: "abcdefghij".into(),
+            cursor: 10,
             editing: None,
         };
         let (lines, cursor_row, cursor_col) = input_visual(&input, 8, true);
@@ -1011,12 +1016,28 @@ mod tests {
             target_path: "a".into(),
             target_anchor: crate::state::Anchor::File,
             buffer: "あいう".into(),
+            cursor: 9,
             editing: Some(1),
         };
         let (lines, cursor_row, cursor_col) = input_visual(&input, 8, true);
 
         assert_eq!(line_text(&lines[0]), "  ┃ あい");
         assert_eq!(line_text(&lines[1]), "  ┃ う");
+        assert_eq!(cursor_row, 1);
+        assert_eq!(cursor_col, 6);
+    }
+
+    #[test]
+    fn input_visual_places_cursor_in_the_middle_of_wrapped_text() {
+        let input = InputState {
+            target_path: "a".into(),
+            target_anchor: crate::state::Anchor::File,
+            buffer: "abcdefghij".into(),
+            cursor: 6,
+            editing: Some(1),
+        };
+        let (_, cursor_row, cursor_col) = input_visual(&input, 8, true);
+
         assert_eq!(cursor_row, 1);
         assert_eq!(cursor_col, 6);
     }
@@ -1050,6 +1071,7 @@ mod tests {
             target_path: "a.txt".into(),
             target_anchor: Anchor::File,
             buffer: "abcdefghijklmnopqrstuvwxyz".into(),
+            cursor: 26,
             editing: None,
         });
         let selected = app.rows[app.cursor];

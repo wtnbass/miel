@@ -12,7 +12,6 @@ mod theme;
 mod ui;
 
 use std::io;
-use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -27,7 +26,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
-use app::App;
+use app::{App, EditorRequest};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -136,8 +135,8 @@ fn run(
     while !app.should_quit {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        if let Some((editor, path, line)) = app.pending_editor.take() {
-            suspend_for_editor(terminal, app, &editor, &path, line)?;
+        if let Some(request) = app.pending_editor.take() {
+            suspend_for_editor(terminal, app, request)?;
             continue;
         }
 
@@ -216,13 +215,11 @@ fn run_command(
     Ok(())
 }
 
-// TUI を一時停止してエディタを開き、戻ってきたらリロードする
+// TUI を一時停止してsource fileまたはcomment用一時fileをエディタで開く。
 fn suspend_for_editor(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    editor: &str,
-    path: &Path,
-    line: u32,
+    request: EditorRequest,
 ) -> io::Result<()> {
     let kitty = app.kitty_protocol;
     let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -231,22 +228,38 @@ fn suspend_for_editor(
     }
     ratatui::restore();
 
+    let (editor, path, line) = match &request {
+        EditorRequest::File { editor, path, line } => {
+            (editor.as_str(), path.as_path(), Some(*line))
+        }
+        EditorRequest::Comment { editor, file } => (editor.as_str(), file.path(), None),
+    };
     let mut parts = editor.split_whitespace();
     let program = parts.next().unwrap_or_default();
-    let status = Command::new(program)
-        .args(parts)
-        .arg(format!("+{line}"))
-        .arg(path)
-        .status();
+    let mut command = Command::new(program);
+    command.args(parts);
+    if let Some(line) = line {
+        command.arg(format!("+{line}"));
+    }
+    let status = command.arg(path).status();
 
     *terminal = ratatui::init();
     if kitty {
         enable_keyboard_enhancement();
     }
     let _ = execute!(io::stdout(), EnableMouseCapture);
-    match status {
-        Ok(_) => app.reload(),
-        Err(err) => app.status_message = Some(format!("editor failed: {err}")),
+    match (status, request) {
+        (Ok(status), EditorRequest::File { .. }) if status.success() => app.reload(),
+        (Ok(status), EditorRequest::Comment { file, .. }) if status.success() => {
+            match std::fs::read_to_string(file.path()) {
+                Ok(buffer) => app.apply_comment_editor(buffer),
+                Err(err) => app.status_message = Some(format!("comment editor read failed: {err}")),
+            }
+        }
+        (Ok(status), _) => {
+            app.status_message = Some(format!("editor exited with {status}"));
+        }
+        (Err(err), _) => app.status_message = Some(format!("editor failed: {err}")),
     }
     Ok(())
 }

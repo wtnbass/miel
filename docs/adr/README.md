@@ -23,6 +23,7 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0016: comment ID と完了報告でレビュー対応を結び付ける](0016-link-comments-and-agent-completion-reports.md)
 - [ADR 0017: comment inbox と HEAD 単位の comment ID を使う](0017-add-comment-inbox-and-head-scoped-comment-ids.md)
 - [ADR 0018: two-face で syntax highlight を拡張する](0018-extend-syntax-highlighting-with-two-face.md)
+- [ADR 0019: comment入力をTUIと外部editorで継続する](0019-edit-comments-in-tui-and-external-editor.md)
 
 ## 状態
 

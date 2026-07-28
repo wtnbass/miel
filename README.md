@@ -111,6 +111,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `x` | resolve / unresolve comment |
 | `d` | delete comment |
 | `e` | open cursor position in `$EDITOR` |
+| `Alt+e` | edit the active comment input in `$EDITOR` |
 | `r` | reload diff |
 | `S` | submit review and wake `miel wait` |
 | `A` | approve current changes without committing |
@@ -119,8 +120,9 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `q` | quit (comments are saved; restart to resume) |
 | `?` | help |
 
-In comment input: `Enter` saves; `Ctrl+j` inserts a newline; `Ctrl+h` or `Backspace` deletes the previous character; and `Esc` cancels.
+In comment input: `Enter` saves; `Ctrl+j` inserts a newline; arrow keys or `Ctrl+b` / `Ctrl+f` move the cursor; `Home` / `End` or `Ctrl+a` / `Ctrl+e` move within a logical line; `Ctrl+h`, `Backspace`, and `Delete` remove characters; `Alt+e` continues editing in `$VISUAL` or `$EDITOR`; and `Esc` cancels.
 `Ctrl+Enter` also inserts a newline when the terminal path supports the kitty keyboard protocol; otherwise it is indistinguishable from `Enter`.
+Text returned from an external editor remains unsaved in the TUI until `Enter` is pressed.
 
 Mouse: wheel to scroll, click to move the cursor, click anywhere on a file header to toggle viewed, drag to select lines, double-click to start a comment.
 

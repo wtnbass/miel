@@ -150,6 +150,11 @@ UI 文言は英語とし、キーバインドは vim 風の固定とする。
 
 diff は常に HEAD と working tree の全差分および untracked file を表示する。
 
+コメント入力はUTF-8のchar境界を保つbyte offsetでcursorを管理し、途中への挿入、削除、左右移動、論理行の上下および先頭・末尾移動を行う。
+入力中の`Alt+e`は現在の本文をsystem temporary directoryのMarkdown fileへ書き、`$VISUAL`または`$EDITOR`で編集する。
+editorが正常終了したときだけ一時fileの内容をTUI入力へ戻し、コメントの永続化は通常どおり`Enter`で行う。
+一時fileはeditor終了後に削除し、editorの起動失敗または異常終了時はTUI内の未保存本文を維持する。
+
 `h` と `l` は行番号の gutter を固定したまま、diff 本文を一列ずつ左右へスクロールする。
 `z` はファイルを viewed または unviewed にする。
 viewed file はヘッダを残して本文とコメントを折り畳み、repository state に `path -> All file diff hash` として保存する。
