@@ -1,4 +1,5 @@
 mod app;
+mod comment_inbox;
 mod event;
 mod file_tree;
 mod git;

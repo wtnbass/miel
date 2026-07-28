@@ -1,6 +1,6 @@
 # ADR 0016: comment ID と完了報告でレビュー対応を結び付ける
 
-- 状態: Accepted
+- 状態: Superseded by [ADR 0017](0017-add-comment-inbox-and-head-scoped-comment-ids.md)
 - 決定日: 2026-07-28
 
 ## 背景

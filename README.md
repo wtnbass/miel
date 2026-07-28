@@ -114,6 +114,7 @@ The mailbox is latest-wins. A review submitted before `miel wait` is returned im
 | `r` | reload diff |
 | `S` | submit review and wake `miel wait` |
 | `A` | approve current changes without committing |
+| `O` | open the active comment inbox |
 | `m` | show the latest agent completion report |
 | `q` | quit (comments are saved; restart to resume) |
 | `?` | help |
@@ -124,6 +125,8 @@ In comment input: `Enter` saves; `Ctrl+j` inserts a newline; `Ctrl+h` or `Backsp
 Mouse: wheel to scroll, click to move the cursor, click anywhere on a file header to toggle viewed, drag to select lines, double-click to start a comment.
 
 In the file tree, use `j` / `k` to move without changing the diff, `h` / `l` to collapse or expand directories, and `Enter` or `l` on a file to open it in the diff pane. Clicking directories toggles them; clicking a file opens it.
+
+The comment inbox groups all draft, open, and outdated comments by file. Comments whose files are no longer in the diff appear in a separate section with their original snippets. Use `j` / `k` to move, `Enter` to jump to an attached diff comment, `c` to edit, `x` to resolve, `d` to delete, and `O` or `Esc` to return to the diff.
 
 ## Files
 

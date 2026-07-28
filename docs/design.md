@@ -68,7 +68,9 @@ resolved は折りたたんで表示し、次の submit で active state から�
 入力欄全体が画面高へ収まらない場合は末尾側を表示し、IME の preedit 位置を画面内に残す。
 
 各 review event には、open と outdated の全コメントを含める。
-各コメントには repository 内で単調増加し、review round と HEAD の変更をまたいで再利用しない安定した ID を割り当てる。
+各コメントには同じ HEAD の review lifecycle 内で単調増加し、削除後も再利用しない安定した ID を割り当てる。
+HEAD 変更時の cleanup ではコメントを削除して次の ID を `1` へ戻す。
+review 履歴上のコメントは session ID と comment ID の組で識別し、現在の state と TUI 内では comment ID だけで識別する。
 review event のコメント見出しには `{#comment-N}` として ID を含め、エージェントの完了報告から指摘を参照できるようにする。
 以前のラウンドから残るコメントには、持ち越し元のラウンドを記載する。
 review event の見出し、状態表示、履歴注記、エージェント向け指示は英語で生成する。
@@ -181,6 +183,13 @@ kitty keyboard protocol を検出できた端末経路では `Ctrl+Enter` も改
 file header は行全体をクリック領域とし、その file の viewed 状態を切り替える。
 sidebar では directory click、file click、scroll を扱う。
 file click は対象 file の header へ移動して diff に focus する。
+
+`O` は active なコメントだけを一覧する comment inbox を開く。
+inbox は `draft`、`open`、`outdated` を diff の file 順にまとめ、diff に存在しない file のコメントを末尾の独立した group へ original snippet とともに表示する。
+cursor は配列位置ではなく comment ID で保持し、resolve または delete 後は次、なければ前のコメントへ移動する。
+`j` と `k` はコメント間を移動し、`Enter` は現在の diff に表示できるコメントへジャンプする。
+`c` はコメントを編集し、`x` は resolve、`d` は削除、`O` と `Esc` は diff へ戻る。
+diff に存在しないコメントは inbox 内で編集、resolve、削除できるが、`Enter` では移動しない。
 入力中と確認 dialog の表示中はマウス操作を無視する。
 
 ステータスラインの操作結果は、次のキー入力、クリック、ドラッグ、またはマウススクロールで消す。
@@ -192,7 +201,7 @@ filesystem watcher の access event は非破壊の読み取りを表すため�
 右側にはファイル位置と Approve 状態を表示する。
 メッセージを時間で自動消去しない。
 
-関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
+関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md)、[ADR 0017](adr/0017-add-comment-inbox-and-head-scoped-comment-ids.md) を参照する。
 
 ## project skill
 

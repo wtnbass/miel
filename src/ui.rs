@@ -11,7 +11,7 @@ use crate::app::{
 use crate::file_tree::{Node, NodeKind};
 use crate::git::{FileDiff, FileStatus, StageState};
 use crate::highlight;
-use crate::state::{Comment, CommentStatus};
+use crate::state::{Anchor, Comment, CommentStatus};
 use crate::theme;
 
 const SIDEBAR_WIDTH: u16 = 32;
@@ -36,37 +36,184 @@ fn status_label_color(status: FileStatus, stage: StageState) -> (&'static str, C
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main_area, status_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    let (sidebar_area, diff_area) = if app.sidebar_visible {
-        let width = SIDEBAR_WIDTH.min(main_area.width.saturating_sub(1));
-        let [sidebar, diff] =
-            Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(main_area);
-        app.sidebar_width = width;
-        (Some(sidebar), diff)
-    } else {
+    if app.comment_inbox.visible {
         app.sidebar_width = 0;
-        (None, main_area)
-    };
-    app.resize(diff_area.width, diff_area.height);
-
-    if app.rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new("no uncommitted changes").centered().dim(),
-            diff_area,
-        );
+        app.resize(main_area.width, main_area.height);
+        draw_comment_inbox(frame, app, main_area);
     } else {
-        draw_diff(frame, app, diff_area);
-    }
-    if let Some(area) = sidebar_area {
-        draw_sidebar(frame, app, area);
+        let (sidebar_area, diff_area) = if app.sidebar_visible {
+            let width = SIDEBAR_WIDTH.min(main_area.width.saturating_sub(1));
+            let [sidebar, diff] =
+                Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
+                    .areas(main_area);
+            app.sidebar_width = width;
+            (Some(sidebar), diff)
+        } else {
+            app.sidebar_width = 0;
+            (None, main_area)
+        };
+        app.resize(diff_area.width, diff_area.height);
+
+        if app.rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no uncommitted changes").centered().dim(),
+                diff_area,
+            );
+        } else {
+            draw_diff(frame, app, diff_area);
+        }
+        if let Some(area) = sidebar_area {
+            draw_sidebar(frame, app, area);
+        }
     }
     draw_status_line(frame, app, status_area);
 
+    if app.comment_inbox.visible && app.input.is_some() {
+        draw_inbox_input(frame, app);
+    }
     if app.show_help {
         draw_help(frame, app);
     }
     if app.show_agent_report {
         draw_agent_report(frame, app);
     }
+}
+
+fn draw_comment_inbox(frame: &mut Frame, app: &mut App, area: Rect) {
+    let ids = app.inbox_comment_ids();
+    let block = Block::bordered().title(format!(" Comments · {} active ", ids.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if ids.is_empty() {
+        frame.render_widget(Paragraph::new("no active comments").centered().dim(), inner);
+        app.comment_inbox.scroll = 0;
+        return;
+    }
+
+    let content_width = inner.width.saturating_sub(6) as usize;
+    let mut rows: Vec<(Line<'static>, Option<u64>)> = Vec::new();
+    let mut previous_path: Option<String> = None;
+    let mut detached_section = false;
+    for id in ids {
+        let Some(comment) = app.inbox_comment(id) else {
+            continue;
+        };
+        let detached = app.inbox_comment_is_detached(id);
+        if detached && !detached_section {
+            if !rows.is_empty() {
+                rows.push((Line::default(), None));
+            }
+            rows.push((
+                Line::from("Files no longer in diff")
+                    .fg(theme::MODIFIED)
+                    .bold(),
+                None,
+            ));
+            previous_path = None;
+            detached_section = true;
+        }
+        if previous_path.as_deref() != Some(comment.path.as_str()) {
+            if previous_path.is_some() {
+                rows.push((Line::default(), None));
+            }
+            rows.push((Line::from(comment.path.clone()).bold(), None));
+            previous_path = Some(comment.path.clone());
+        }
+
+        let status = match comment.status {
+            CommentStatus::Draft => "draft",
+            CommentStatus::Open => "open",
+            CommentStatus::Outdated => "outdated",
+            CommentStatus::Resolved => "resolved",
+        };
+        let mut label = format!("  #{}  {status}", comment.id);
+        if let Some(round) = comment.round {
+            label.push_str(&format!(" · round {round}"));
+        }
+        if let Anchor::Lines {
+            line: Some(line), ..
+        } = &comment.anchor
+        {
+            label.push_str(&format!(" · line {line}"));
+        }
+        if detached {
+            label.push_str(" · target not in diff");
+        }
+        let mut header = Line::from(label).fg(theme::ACCENT).bold();
+        if app.comment_inbox.cursor_id == Some(id) {
+            header = paint_line_background(header, inner.width, theme::CURSOR_BG);
+        }
+        rows.push((header, Some(id)));
+
+        if let Anchor::Lines { snippet, .. } = &comment.anchor {
+            for snippet_line in snippet {
+                rows.push((
+                    Line::from(vec![
+                        "    ┊ ".fg(theme::MODIFIED).dim(),
+                        snippet_line.clone().dim(),
+                    ]),
+                    None,
+                ));
+            }
+        }
+        rows.extend(
+            wrap_text(&comment.body, content_width)
+                .into_iter()
+                .map(|body| {
+                    (
+                        Line::from(vec!["    ┃ ".fg(theme::ACCENT), Span::from(body)]),
+                        None,
+                    )
+                }),
+        );
+    }
+
+    let selected_line = rows
+        .iter()
+        .position(|(_, id)| *id == app.comment_inbox.cursor_id)
+        .unwrap_or_default();
+    let height = inner.height.max(1) as usize;
+    if selected_line < app.comment_inbox.scroll {
+        app.comment_inbox.scroll = selected_line;
+    } else if selected_line >= app.comment_inbox.scroll + height {
+        app.comment_inbox.scroll = selected_line + 1 - height;
+    }
+    let max_scroll = rows.len().saturating_sub(height);
+    app.comment_inbox.scroll = app.comment_inbox.scroll.min(max_scroll);
+    let lines = rows
+        .into_iter()
+        .skip(app.comment_inbox.scroll)
+        .take(height)
+        .map(|(line, _)| line)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_inbox_input(frame: &mut Frame, app: &App) {
+    let Some(input) = &app.input else {
+        return;
+    };
+    let outer = frame.area();
+    let width = 72.min(outer.width.saturating_sub(2));
+    let (mut lines, mut cursor_row, cursor_col) =
+        input_visual(input, width.saturating_sub(2), app.kitty_protocol);
+    let max_content_height = outer.height.saturating_sub(4).max(1) as usize;
+    if lines.len() > max_content_height {
+        let start = lines.len() - max_content_height;
+        lines = lines.drain(start..).collect();
+        cursor_row = cursor_row.saturating_sub(start);
+    }
+    let height = (lines.len() as u16 + 2).min(outer.height.saturating_sub(2));
+    let area = centered(outer, width, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" edit comment ")),
+        area,
+    );
+    frame.set_cursor_position((
+        area.x + 1 + (cursor_col as u16).min(width.saturating_sub(3)),
+        area.y + 1 + (cursor_row as u16).min(height.saturating_sub(3)),
+    ));
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -584,6 +731,11 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
             newline_key_hint(app.kitty_protocol)
         ))
         .dim()
+    } else if app.comment_inbox.visible {
+        Line::from(
+            " j/k comments · Enter jump · c edit · x resolve · d delete · O/Esc diff · ? help ",
+        )
+        .dim()
     } else if app.focus == Pane::Tree {
         Line::from(
             " j/k move · h/l collapse/open · Enter select · a stage toggle · Z staged viewed · Ctrl+w l diff · Ctrl+b hide ",
@@ -601,7 +753,9 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut right: Vec<Span> = Vec::new();
-    if let Some((current, total)) = app.file_position() {
+    if !app.comment_inbox.visible
+        && let Some((current, total)) = app.file_position()
+    {
         right.push(format!("file {current}/{total} ").dim());
     }
     if app.store.approved_diff_hash().is_some() {
@@ -660,6 +814,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_entry("d", "delete comment"),
         help_entry("S", "submit review"),
         help_entry("A", "approve current changes"),
+        help_entry("O", "open comment inbox"),
         help_entry("m", "show latest agent report"),
         Line::default(),
         Line::from("Files").fg(theme::ACCENT).bold(),
@@ -1157,5 +1312,49 @@ mod tests {
         assert!(rendered.contains("Round 2"));
         assert!(rendered.contains("Fixed comment #7."));
         assert!(rendered.contains("cargo test passed."));
+    }
+
+    #[test]
+    fn comment_inbox_renders_detached_outdated_comments() {
+        let (_dir, mut app) = rendering_app(None);
+        app.store
+            .add(
+                "a.txt".into(),
+                Anchor::Lines {
+                    snippet: vec!["+changed".into()],
+                    line: Some(1),
+                },
+                "attached comment".into(),
+            )
+            .unwrap();
+        app.store
+            .add(
+                "src/gone.rs".into(),
+                Anchor::Lines {
+                    snippet: vec!["-removed();".into()],
+                    line: Some(42),
+                },
+                "verify why this disappeared".into(),
+            )
+            .unwrap();
+        app.store.mark_outdated(&[2]).unwrap();
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('O'),
+            ratatui::crossterm::event::KeyModifiers::SHIFT,
+        ));
+        let backend = TestBackend::new(80, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+
+        let rendered = buffer_lines(&terminal).join("\n");
+        assert!(rendered.contains("Comments · 2 active"));
+        assert!(rendered.contains("+changed"));
+        assert!(rendered.contains("attached comment"));
+        assert!(rendered.contains("Files no longer in diff"));
+        assert!(rendered.contains("src/gone.rs"));
+        assert!(rendered.contains("#2  outdated · line 42 · target not in diff"));
+        assert!(rendered.contains("-removed();"));
+        assert!(rendered.contains("verify why this disappeared"));
     }
 }

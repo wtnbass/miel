@@ -8,6 +8,7 @@ use ratatui::crossterm::event::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::comment_inbox::CommentInbox;
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
 use crate::file_tree::{FileTree, compare_paths};
 use crate::git::{self, FileDiff, StageState};
@@ -137,6 +138,7 @@ pub struct App {
     pub tree_viewport_height: usize,
     pub focus: Pane,
     pub file_tree: FileTree,
+    pub comment_inbox: CommentInbox,
     // 直近の描画で sticky ヘッダが出ていたか (クリック位置 → 行の変換に必要)
     pub last_sticky: bool,
     last_click: Option<(Instant, usize)>,
@@ -191,6 +193,7 @@ impl App {
             tree_viewport_height: 0,
             focus: Pane::Diff,
             file_tree: FileTree::default(),
+            comment_inbox: CommentInbox::default(),
             last_sticky: false,
             last_click: None,
             drag_origin: None,
@@ -279,6 +282,10 @@ impl App {
             self.handle_agent_report_key(key);
             return;
         }
+        if self.comment_inbox.visible {
+            self.handle_comment_inbox_key(key);
+            return;
+        }
         if self.pending_window {
             self.pending_window = false;
             match key.code {
@@ -316,6 +323,10 @@ impl App {
         if key.code == KeyCode::Char('m') && self.agent_report.is_some() {
             self.show_agent_report = true;
             self.agent_report_scroll = 0;
+            return;
+        }
+        if key.code == KeyCode::Char('O') {
+            self.open_comment_inbox();
             return;
         }
         if self.focus == Pane::Tree {
@@ -445,6 +456,123 @@ impl App {
         }
     }
 
+    fn open_comment_inbox(&mut self) {
+        self.comment_inbox.visible = true;
+        let current_id = match self.rows.get(self.cursor) {
+            Some(Row::CommentHeader { comment, .. }) => {
+                self.store.comments.get(*comment).map(|comment| comment.id)
+            }
+            _ => None,
+        };
+        if current_id.is_some_and(|id| self.inbox_comment_ids().contains(&id)) {
+            self.comment_inbox.cursor_id = current_id;
+        }
+        self.ensure_comment_inbox_cursor();
+    }
+
+    pub fn inbox_comment_ids(&self) -> Vec<u64> {
+        self.comment_inbox
+            .active_comment_ids(&self.files, &self.all_files, &self.store.comments)
+    }
+
+    pub fn inbox_comment(&self, id: u64) -> Option<&Comment> {
+        self.store.comments.iter().find(|comment| comment.id == id)
+    }
+
+    pub fn inbox_comment_is_detached(&self, id: u64) -> bool {
+        self.inbox_comment(id)
+            .is_some_and(|comment| CommentInbox::is_detached(comment, &self.all_files))
+    }
+
+    fn ensure_comment_inbox_cursor(&mut self) {
+        let ids = self.inbox_comment_ids();
+        self.comment_inbox.ensure_cursor(&ids);
+    }
+
+    fn move_comment_inbox_cursor(&mut self, delta: isize) {
+        let ids = self.inbox_comment_ids();
+        self.comment_inbox.move_cursor(&ids, delta);
+    }
+
+    fn jump_from_comment_inbox(&mut self) {
+        let Some(id) = self.comment_inbox.cursor_id else {
+            return;
+        };
+        let position = self.rows.iter().position(|row| match row {
+            Row::CommentHeader { comment, .. } => self
+                .store
+                .comments
+                .get(*comment)
+                .is_some_and(|comment| comment.id == id),
+            _ => false,
+        });
+        if let Some(position) = position {
+            self.cursor = position;
+            self.comment_inbox.visible = false;
+            self.focus = Pane::Diff;
+        } else {
+            self.status_message = Some("comment target is not in the current diff".into());
+        }
+    }
+
+    fn edit_comment_from_inbox(&mut self) {
+        let Some(comment) = self
+            .comment_inbox
+            .cursor_id
+            .and_then(|id| self.inbox_comment(id))
+            .cloned()
+        else {
+            return;
+        };
+        self.input = Some(InputState {
+            target_path: comment.path,
+            target_anchor: comment.anchor,
+            buffer: comment.body,
+            editing: Some(comment.id),
+        });
+    }
+
+    fn resolve_comment_from_inbox(&mut self) {
+        let Some(id) = self.comment_inbox.cursor_id else {
+            return;
+        };
+        let ids = self.inbox_comment_ids();
+        let index = ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .unwrap_or(0);
+        match self.store.toggle_resolved(id) {
+            Ok(()) => {
+                self.refresh_rows();
+                self.select_comment_inbox_after(index);
+            }
+            Err(err) => self.status_message = Some(format!("state save failed: {err}")),
+        }
+    }
+
+    fn delete_comment_from_inbox(&mut self) {
+        let Some(id) = self.comment_inbox.cursor_id else {
+            return;
+        };
+        let ids = self.inbox_comment_ids();
+        let index = ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .unwrap_or(0);
+        match self.store.delete(id) {
+            Ok(()) => {
+                self.refresh_rows();
+                self.select_comment_inbox_after(index);
+            }
+            Err(err) => self.status_message = Some(format!("state save failed: {err}")),
+        }
+    }
+
+    fn select_comment_inbox_after(&mut self, previous_index: usize) {
+        let ids = self.inbox_comment_ids();
+        self.comment_inbox.select_after(&ids, previous_index);
+    }
+
     fn handle_help_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('?') | KeyCode::Esc => {
@@ -473,6 +601,25 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.agent_report_scroll = self.agent_report_scroll.saturating_sub(1);
             }
+            _ => {}
+        }
+    }
+
+    fn handle_comment_inbox_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('O') | KeyCode::Esc => self.comment_inbox.visible = false,
+            KeyCode::Char('q') if key.modifiers.is_empty() => self.should_quit = true,
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                self.help_scroll = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.move_comment_inbox_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_comment_inbox_cursor(-1),
+            KeyCode::Char('G') => self.move_comment_inbox_cursor(isize::MAX),
+            KeyCode::Enter => self.jump_from_comment_inbox(),
+            KeyCode::Char('c') => self.edit_comment_from_inbox(),
+            KeyCode::Char('x') => self.resolve_comment_from_inbox(),
+            KeyCode::Char('d') => self.delete_comment_from_inbox(),
             _ => {}
         }
     }
@@ -564,6 +711,14 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     self.agent_report_scroll = self.agent_report_scroll.saturating_sub(3);
                 }
+                _ => {}
+            }
+            return;
+        }
+        if self.comment_inbox.visible {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => self.move_comment_inbox_cursor(3),
+                MouseEventKind::ScrollUp => self.move_comment_inbox_cursor(-3),
                 _ => {}
             }
             return;
@@ -1166,6 +1321,7 @@ impl App {
         self.viewed_files = self.store.viewed_files().clone();
         self.mark_outdated_comments();
         self.set_display_files(display_files);
+        self.ensure_comment_inbox_cursor();
     }
 
     fn set_display_files(&mut self, mut files: Vec<FileDiff>) {
@@ -2950,5 +3106,79 @@ mod tests {
         assert!(app.store.comments.is_empty());
         assert!(!app.rows.iter().any(|r| r.is_comment_header()));
         assert!(app.rows[app.cursor].is_selectable());
+    }
+
+    #[test]
+    fn comment_inbox_orders_diff_comments_before_detached_comments() {
+        let (_dir, mut app) = app();
+        app.store
+            .add("z-gone".into(), Anchor::File, "missing".into())
+            .unwrap();
+        app.store
+            .add("a".into(), Anchor::File, "attached".into())
+            .unwrap();
+        app.store
+            .add("c-gone".into(), Anchor::File, "also missing".into())
+            .unwrap();
+        app.refresh_rows();
+
+        assert_eq!(app.inbox_comment_ids(), vec![2, 3, 1]);
+        assert!(!app.inbox_comment_is_detached(2));
+        assert!(app.inbox_comment_is_detached(1));
+    }
+
+    #[test]
+    fn comment_inbox_jumps_to_attached_comment_and_keeps_detached_selected() {
+        let (_dir, mut app) = app();
+        app.store
+            .add("a".into(), Anchor::File, "attached".into())
+            .unwrap();
+        app.store
+            .add("gone".into(), Anchor::File, "missing".into())
+            .unwrap();
+        app.refresh_rows();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+        assert!(app.comment_inbox.visible);
+        assert_eq!(app.comment_inbox.cursor_id, Some(1));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.comment_inbox.visible);
+        assert!(matches!(app.rows[app.cursor], Row::CommentHeader { .. }));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.comment_inbox.cursor_id, Some(2));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.comment_inbox.visible);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("comment target is not in the current diff")
+        );
+    }
+
+    #[test]
+    fn comment_inbox_edits_resolves_and_deletes_detached_comments() {
+        let (_dir, mut app) = app();
+        app.store
+            .add("gone-a".into(), Anchor::File, "first".into())
+            .unwrap();
+        app.store
+            .add("gone-b".into(), Anchor::File, "second".into())
+            .unwrap();
+        app.open_comment_inbox();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.input.as_ref().unwrap().editing, Some(1));
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.store.comments[0].body, "first!");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.store.comments[0].status, CommentStatus::Resolved);
+        assert_eq!(app.comment_inbox.cursor_id, Some(2));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.store.comments.len(), 1);
+        assert_eq!(app.comment_inbox.cursor_id, None);
     }
 }

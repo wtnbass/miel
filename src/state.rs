@@ -240,6 +240,7 @@ impl Store {
 
     pub fn clear_for_head(&mut self, current: Option<String>) -> Result<()> {
         self.comments.clear();
+        self.next_id = 1;
         self.round = 0;
         self.session_id = None;
         self.approved_diff_hash = None;
@@ -359,6 +360,20 @@ mod tests {
         store.add("a".into(), Anchor::File, "three".into()).unwrap();
         let ids: Vec<u64> = store.comments.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn head_clear_restarts_comment_ids() {
+        let (_dir, mut store) = store();
+        store.add("a".into(), Anchor::File, "one".into()).unwrap();
+        store.add("a".into(), Anchor::File, "two".into()).unwrap();
+
+        store.clear_for_head(Some("new-head".into())).unwrap();
+        store
+            .add("b".into(), Anchor::File, "new lifecycle".into())
+            .unwrap();
+
+        assert_eq!(store.comments[0].id, 1);
     }
 
     #[test]
