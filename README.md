@@ -128,6 +128,8 @@ In the file tree, use `j` / `k` to move without changing the diff, `h` / `l` to 
 
 The comment inbox groups all draft, open, and outdated comments by file. Comments whose files are no longer in the diff appear in a separate section with their original snippets. Use `j` / `k` to move, `Enter` to jump to an attached diff comment, `c` to edit, `x` to resolve, `d` to delete, and `O` or `Esc` to return to the diff.
 
+Syntax highlighting covers common programming, markup, configuration, and infrastructure languages, including TypeScript/TSX, TOML, Dockerfile, Nix, Terraform, Vue, Svelte, Kotlin, Swift, Dart, and the languages bundled with syntect. Extensionless names such as `Dockerfile` and `Makefile` are detected directly.
+
 ## Files
 
 miel keeps each canonical repository path in a distinct directory under `$XDG_STATE_HOME/miel/` (or `~/.local/state/miel/`):

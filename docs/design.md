@@ -141,8 +141,10 @@ backup の保存数または保存期間を制限する prune は未実装であ
 
 ## TUI
 
-実装は Rust、clap、ratatui、git2、syntect を使用する。
+実装は Rust、clap、ratatui、git2、syntect、two-face を使用する。
 diff は unified 形式で表示し、syntax highlight と行内差分を強調する。
+syntax highlight は syntect の既定Syntaxとtwo-faceの追加Syntaxを使用し、拡張子に加えて`Dockerfile`や`Makefile`などのファイル名全体でもSyntaxを選択する。
+正規表現engineはpure Rustのfancy-regexを維持し、この構成で利用できない一部の追加Syntaxは対象外とする。
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 

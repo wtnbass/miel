@@ -5,7 +5,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::Theme;
-use syntect::parsing::SyntaxSet;
+use syntect::parsing::{SyntaxReference, SyntaxSet};
 
 use crate::git::{FileDiff, Hunk};
 use crate::theme;
@@ -31,18 +31,29 @@ pub struct Highlighter {
 impl Highlighter {
     pub fn new() -> Self {
         Self {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
+            syntaxes: two_face::syntax::extra_newlines(),
             theme: theme::syntax_theme(),
         }
+    }
+
+    // Dockerfile や Makefile など拡張子を持たない名前を先に照合し、
+    // 通常のファイルは拡張子で照合する。
+    fn syntax_for_path(&self, path: &str) -> Option<&SyntaxReference> {
+        let path = Path::new(path);
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| self.syntaxes.find_syntax_by_extension(name))
+            .or_else(|| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .and_then(|extension| self.syntaxes.find_syntax_by_extension(extension))
+            })
     }
 
     pub fn highlight_file(&self, file: &FileDiff) -> FileHighlight {
         let emphasis = file.hunks.iter().map(emphasis_ranges).collect();
         let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
-        let syntax = Path::new(&file.path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(|e| self.syntaxes.find_syntax_by_extension(e));
+        let syntax = self.syntax_for_path(&file.path);
         let Some(syntax) = syntax.filter(|_| total <= MAX_LINES) else {
             return FileHighlight {
                 lines: None,
@@ -219,6 +230,30 @@ mod tests {
             (0xc9, 0xd1, 0xd9)
         );
         assert_eq!(theme.name.as_deref(), Some("GitHub Dark"));
+    }
+
+    #[test]
+    fn syntax_set_covers_major_languages_and_special_file_names() {
+        let highlighter = Highlighter::new();
+        for (path, expected) in [
+            ("src/main.rs", "Rust"),
+            ("web/app.ts", "TypeScript"),
+            ("web/app.tsx", "TypeScriptReact"),
+            ("Cargo.toml", "TOML"),
+            ("Dockerfile", "Dockerfile"),
+            ("flake.nix", "Nix"),
+            ("infra/main.tf", "Terraform"),
+            ("Makefile", "Makefile"),
+            ("CMakeLists.txt", "CMake"),
+        ] {
+            assert_eq!(
+                highlighter
+                    .syntax_for_path(path)
+                    .map(|syntax| syntax.name.as_str()),
+                Some(expected),
+                "{path}"
+            );
+        }
     }
 
     #[test]
