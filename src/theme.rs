@@ -32,7 +32,10 @@ pub fn syntax_theme() -> Theme {
         scopes: vec![
             syntax_rule("comment", syntax_color(139, 148, 158)),
             syntax_rule(
-                "constant, support.constant, variable.other.constant",
+                // JSX/HTML の属性名や this/super も GitHub Dark と同様の
+                // constant blue に載せて JSX diff の無色トークンを減らす。
+                "constant, support.constant, variable.other.constant, \
+                 entity.other.attribute-name, variable.language",
                 syntax_color(121, 192, 255),
             ),
             syntax_rule(

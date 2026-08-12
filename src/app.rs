@@ -13,7 +13,7 @@ use crate::comment_inbox::CommentInbox;
 use crate::event::{EventKind, EventMetadata, render_approved, render_cancelled};
 use crate::file_tree::{FileTree, compare_paths};
 use crate::git::{self, FileDiff, StageState};
-use crate::highlight::{FileHighlight, Highlighter};
+use crate::highlight::{FileHighlight, HighlightService};
 use crate::review::{self, Entry};
 use crate::runtime::{CompletionReport, Runtime};
 use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
@@ -260,7 +260,7 @@ pub struct App {
     last_click: Option<(Instant, usize)>,
     drag_origin: Option<usize>,
     pub highlights: HashMap<usize, FileHighlight>,
-    highlighter: Highlighter,
+    highlight_service: HighlightService,
     // path -> viewed にした時点の All file diff hash。
     viewed_files: HashMap<String, String>,
     pending_g: bool,
@@ -314,7 +314,7 @@ impl App {
             last_click: None,
             drag_origin: None,
             highlights: HashMap::new(),
-            highlighter: Highlighter::new(),
+            highlight_service: HighlightService::spawn(),
             viewed_files: HashMap::new(),
             pending_g: false,
             pending_window: false,
@@ -1088,13 +1088,53 @@ impl App {
         }
     }
 
+    // 描画時に呼ばれる。既にキャッシュにあれば何もせず、無ければ bg worker に投げて
+    // 未完了状態のまま return する。完了は poll_highlights で回収される。
     pub fn ensure_highlight(&mut self, file: usize) {
-        if !self.highlights.contains_key(&file)
-            && let Some(diff) = self.files.get(file)
-        {
-            self.highlights
-                .insert(file, self.highlighter.highlight_file(diff));
+        if self.highlights.contains_key(&file) {
+            return;
         }
+        let Some(diff) = self.files.get(file) else {
+            return;
+        };
+        let path = diff.path.clone();
+        let old_path = diff.old_path.clone().unwrap_or_else(|| diff.path.clone());
+        // old side は HEAD blob、new side は workdir。追加/削除で片方欠けるのは想定内。
+        let old_content = if matches!(
+            diff.status,
+            crate::git::FileStatus::Added | crate::git::FileStatus::Untracked
+        ) {
+            None
+        } else {
+            git::head_blob_content(&self.repo, &old_path)
+        };
+        let new_content = if matches!(diff.status, crate::git::FileStatus::Deleted) {
+            None
+        } else {
+            git::workdir_content(&self.repo, &diff.path)
+        };
+        let diff = diff.clone();
+        self.highlight_service
+            .request(file, path, diff, old_content, new_content);
+    }
+
+    // main loop の tick で呼ぶ。完了ぶんを highlights に流し込む。
+    // 返り値は「何か 1 つでも入った」フラグ (現状の event loop は毎 tick 描画するので
+    // 使っていないが、将来 event-driven 描画へ移行するときの目印として返す)。
+    pub fn poll_highlights(&mut self) -> bool {
+        let results = self.highlight_service.drain_results();
+        let mut changed = false;
+        for result in results {
+            let Some(current) = self.files.get(result.file_index) else {
+                continue;
+            };
+            if current.path != result.path {
+                continue;
+            }
+            self.highlights.insert(result.file_index, result.highlight);
+            changed = true;
+        }
+        changed
     }
 
     pub fn on_comment_header(&self) -> bool {
@@ -1499,6 +1539,9 @@ impl App {
         self.files = files;
         self.scroll_horizontal(0);
         self.highlights.clear();
+        // in-flight のリクエストは古い FileDiff / 古い index を参照している。
+        // ここで generation を上げると drain_results 側で自動的に捨てられる。
+        self.highlight_service.bump_generation();
         self.refresh_rows();
         if let Some(path) = current_path.as_deref()
             && let Some(file) = self.files.iter().position(|file| file.path == path)

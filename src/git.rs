@@ -121,7 +121,9 @@ pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
                     old_lineno: line.old_lineno(),
                     new_lineno: line.new_lineno(),
                     content: String::from_utf8_lossy(line.content())
-                        .trim_end_matches('\n')
+                        // CRLF / CR / LF いずれの改行も末尾から除いておく。
+                        // 残ると diff 行末に生の \r が残って画面に化けて出る。
+                        .trim_end_matches(['\n', '\r'])
                         .replace('\t', "    "),
                 });
             }
@@ -203,6 +205,23 @@ pub fn unstage_file(repo: &Repository, file: &FileDiff) -> Result<()> {
     }
     repo.reset_default(target.as_ref().map(|commit| commit.as_object()), paths)?;
     Ok(())
+}
+
+// diff の `-` 側 / context 側の line number が指すファイル本体 (HEAD blob) を取り出す。
+// 追加・untracked や unborn HEAD ではその path の blob が無く、Some を返せない。
+pub fn head_blob_content(repo: &Repository, path: &str) -> Option<Vec<u8>> {
+    let tree = repo.head().ok()?.peel_to_tree().ok()?;
+    let entry = tree.get_path(Path::new(path)).ok()?;
+    let object = entry.to_object(repo).ok()?;
+    let blob = object.as_blob()?;
+    Some(blob.content().to_vec())
+}
+
+// diff の `+` 側 / context 側の line number が指すファイル本体 (workdir) を取り出す。
+// 削除ずみや symlink・非通常ファイルでは Some を返せない。
+pub fn workdir_content(repo: &Repository, path: &str) -> Option<Vec<u8>> {
+    let workdir = repo.workdir()?;
+    std::fs::read(workdir.join(path)).ok()
 }
 
 fn remove_index_path(index: &mut git2::Index, path: &str) -> Result<()> {

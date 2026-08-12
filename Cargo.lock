@@ -945,6 +945,7 @@ dependencies = [
  "libc",
  "notify",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

@@ -15,6 +15,7 @@ git2 = { version = "0.21.0", default-features = false }
 libc = "0.2.186"
 notify = "8.2.0"
 ratatui = "0.30.2"
+regex = "1.11"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"
@@ -24,3 +25,18 @@ two-face = { version = "0.5.1", default-features = false, features = ["syntect-f
 unicode-width = "0.2.2"
 
 [dev-dependencies]
+
+# syntect と fancy-regex は正規表現ドリブンで dev(-O0) だと 1 行の highlight に
+# 数百ms〜秒オーダーかかる。ハイライトが絡む結合テストが実用時間に収まらないので
+# ここだけ opt-level を上げる。
+[profile.dev.package.syntect]
+opt-level = 2
+
+[profile.dev.package.fancy-regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2

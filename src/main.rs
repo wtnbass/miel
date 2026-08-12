@@ -161,6 +161,8 @@ fn run(
             app.handle_fs_change(&paths);
         }
         app.poll_agent_done();
+        // bg highlight worker からの結果を取り込む。届いていれば次 tick で色付き再描画。
+        app.poll_highlights();
     }
     Ok(())
 }
