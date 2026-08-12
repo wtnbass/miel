@@ -145,6 +145,9 @@ backup の保存数または保存期間を制限する prune は未実装であ
 diff は unified 形式で表示し、syntax highlight と行内差分を強調する。
 syntax highlight は syntect の既定Syntaxとtwo-faceの追加Syntaxを使用し、拡張子に加えて`Dockerfile`や`Makefile`などのファイル名全体でもSyntaxを選択する。
 正規表現engineはpure Rustのfancy-regexを維持し、この構成で利用できない一部の追加Syntaxは対象外とする。
+hunk 単位ではなくファイル本体を hunk 直前まで parse することで parser state を継承し、block comment や template literal の途中で始まる hunk でも正しく色付ける。old 側は HEAD の blob、new 側は working tree のファイルを line number で lookup する。両側が揃わない hunk (追加/削除、file 読み取り失敗) は per-hunk 独立の isolated stream にフォールバックし、少なくとも `-`/`+` 行の syntax state 相互汚染を起こさないようにする。
+改行の検出には CRLF / CR / LF を等価に扱う正規表現 (`\r\n|\r|\n`) を使い、diff line の末尾に生の改行文字が残らないようにする。
+highlight は専用の background thread で実行し、`ensure_highlight` はリクエストの投函だけを行う。UI は結果が届くまで plain diff で描画し、`poll_highlights` が届いたぶんを `highlights` に流し込んだ次の tick から色付き表示に切り替わる。reload 時は generation counter を上げ、飛び古い結果を破棄する。
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 
