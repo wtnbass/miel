@@ -151,6 +151,11 @@ highlight は専用の background thread で実行し、`ensure_highlight` は�
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
 詳細なキーマップと端末要件は [README.md](../README.md) を参照する。
 
+配色は GitHub Primer の semantic color を土台にした Dark と Light の 2 パレットを持ち、起動時に 1 度だけ決める。走行中の切り替えは行わない。
+選択は `--theme <auto|light|dark>` および環境変数 `MIEL_THEME` で行い、CLI が env より優先される。
+`auto` の場合は `terminal-colorsaurus` 経由で OSC 11 と `COLORFGBG` を試し、応答しない端末では Dark に fall back する (誤検出時のコントラスト崩壊が Dark 側の方が小さいため)。
+palette は `OnceLock` に格納し、`theme::accent()` などの薄い関数越しに参照する。syntax theme も同じ mode で GitHub Dark / GitHub Light を出し分ける。
+
 diff は常に HEAD と working tree の全差分および untracked file を表示する。
 
 コメント入力はUTF-8のchar境界を保つbyte offsetでcursorを管理し、途中への挿入、削除、左右移動、論理行の上下および先頭・末尾移動を行う。
