@@ -31,8 +31,19 @@ use app::{App, EditorRequest};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Terminal palette. `auto` queries the terminal background (OSC 11) and
+    /// falls back to `dark` if it cannot be detected.
+    #[arg(long, value_enum, default_value_t = ThemeChoice::Auto, env = "MIEL_THEME")]
+    theme: ThemeChoice,
     #[command(subcommand)]
     command: Option<CliCommand>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ThemeChoice {
+    Auto,
+    Dark,
+    Light,
 }
 
 #[derive(Subcommand)]
@@ -87,6 +98,8 @@ fn main() -> anyhow::Result<()> {
     let migrated = runtime.migrate_legacy(workdir)?;
     let files = git::collect_diff(&repo)?;
     let store = state::Store::load(&runtime)?;
+    // OSC 11 応答に raw stdin を握るため ratatui::init() より先に呼ぶ。
+    theme::init(resolve_theme_mode(cli.theme));
     let mut terminal = ratatui::init();
     let kitty_protocol = enable_keyboard_enhancement();
     let _ = execute!(io::stdout(), EnableMouseCapture);
@@ -112,6 +125,26 @@ fn main() -> anyhow::Result<()> {
     }
     ratatui::restore();
     Ok(result?)
+}
+
+// CLI 引数 (--theme / MIEL_THEME) の選択を Palette の mode に落とす。
+// `Auto` のときだけ terminal-colorsaurus に問い合わせ、失敗したら Dark。
+// tmux / ssh 経由の環境や OSC 11 に応答しない端末では Err が返るので、
+// エラーメッセージは出さず静かに fall back する。
+fn resolve_theme_mode(choice: ThemeChoice) -> theme::ThemeMode {
+    match choice {
+        ThemeChoice::Dark => theme::ThemeMode::Dark,
+        ThemeChoice::Light => theme::ThemeMode::Light,
+        ThemeChoice::Auto => detect_theme_mode().unwrap_or(theme::ThemeMode::Dark),
+    }
+}
+
+fn detect_theme_mode() -> Option<theme::ThemeMode> {
+    use terminal_colorsaurus::{QueryOptions, ThemeMode as DetectedMode, theme_mode};
+    match theme_mode(QueryOptions::default()).ok()? {
+        DetectedMode::Dark => Some(theme::ThemeMode::Dark),
+        DetectedMode::Light => Some(theme::ThemeMode::Light),
+    }
 }
 
 // kitty keyboard protocol がないと Ctrl+j がレガシー入力で LF となり、
@@ -272,7 +305,10 @@ mod tests {
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
 
-    use super::{Cli, CliCommand, SkillTarget, fs_event_may_change_worktree};
+    use super::{
+        Cli, CliCommand, SkillTarget, ThemeChoice, fs_event_may_change_worktree, resolve_theme_mode,
+    };
+    use crate::theme;
 
     #[test]
     fn fs_watcher_ignores_non_mutating_access() {
@@ -326,6 +362,34 @@ mod tests {
         assert!(Cli::try_parse_from(["miel", "done", "--message"]).is_err());
         assert!(Cli::try_parse_from(["miel", "done", "--message", "--wait"]).is_err());
         assert!(Cli::try_parse_from(["miel", "done", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn clap_theme_defaults_to_auto_and_accepts_light_and_dark() {
+        let cli = Cli::try_parse_from(["miel"]).unwrap();
+        assert!(matches!(cli.theme, ThemeChoice::Auto));
+
+        let cli = Cli::try_parse_from(["miel", "--theme", "light"]).unwrap();
+        assert!(matches!(cli.theme, ThemeChoice::Light));
+
+        let cli = Cli::try_parse_from(["miel", "--theme", "dark"]).unwrap();
+        assert!(matches!(cli.theme, ThemeChoice::Dark));
+
+        // 無効な値は拒否する。
+        assert!(Cli::try_parse_from(["miel", "--theme", "sepia"]).is_err());
+    }
+
+    #[test]
+    fn resolve_theme_mode_returns_the_explicit_choice_verbatim() {
+        // detect 経路 (Auto) を触ると terminal 依存になるので、Dark/Light だけを検証する。
+        assert_eq!(
+            resolve_theme_mode(ThemeChoice::Dark),
+            theme::ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode(ThemeChoice::Light),
+            theme::ThemeMode::Light
+        );
     }
 
     #[test]
