@@ -11,11 +11,30 @@ use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{EventKind, EventMetadata, content_hash};
+use crate::util::atomic_write;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct StoredEvent {
     metadata: EventMetadata,
     body: String,
+}
+
+// repo-wide の manifest。event の単調増加 generation はここに置く。
+// version は将来 layout を変えたときの識別子。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Manifest {
+    pub version: u32,
+    #[serde(default)]
+    pub generation: u64,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            generation: 0,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -92,14 +111,25 @@ impl Runtime {
         })
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-    pub fn state_path(&self) -> PathBuf {
-        self.dir.join("state.json")
+    pub fn manifest_path(&self) -> PathBuf {
+        self.dir.join("manifest.json")
     }
-    pub fn review_path(&self) -> PathBuf {
-        self.dir.join("review.md")
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.dir.join("sessions")
+    }
+    // HEAD が None (unborn) の場合は "unborn" を head 部として扱い、フォルダ名が
+    // 常に "<head-or-unborn>-<id>" 形式に揃うようにする。
+    pub fn session_dir(&self, head_hash: Option<&str>, id: &str) -> PathBuf {
+        let head_part = head_hash.unwrap_or("unborn");
+        self.sessions_dir().join(format!("{head_part}-{id}"))
+    }
+    pub fn round_dir(&self, head_hash: Option<&str>, id: &str, round: u32) -> PathBuf {
+        self.session_dir(head_hash, id)
+            .join(format!("round-{round:02}"))
     }
     pub fn event_path(&self) -> PathBuf {
         self.dir.join("event.md")
@@ -117,48 +147,81 @@ impl Runtime {
         self.dir.join("event.ready.json")
     }
 
-    pub fn migrate_legacy(&self, workdir: &Path) -> Result<bool> {
-        let legacy = workdir.join(".miel");
-        if !legacy.is_dir() || self.dir.exists() {
-            return Ok(false);
-        }
-        fs::create_dir_all(self.dir.parent().context("runtime parent")?)?;
-        match fs::rename(&legacy, &self.dir) {
-            Ok(()) => Ok(true),
-            Err(_) => {
-                copy_dir(&legacy, &self.dir)?;
-                fs::remove_dir_all(&legacy).context("remove migrated .miel directory")?;
-                Ok(true)
+    // manifest.json は repo-wide の極小な永続領域。event の generation は
+    // session を跨いで単調増加させる必要があるためここに持たせる。
+    // 破損や欠損時は空の Manifest (version=1, generation=0) を返す。
+    pub fn read_manifest(&self) -> Result<Manifest> {
+        match fs::read(self.manifest_path()) {
+            Ok(bytes) => {
+                let manifest: Manifest =
+                    serde_json::from_slice(&bytes).context("invalid manifest.json")?;
+                Ok(manifest)
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::default()),
+            Err(err) => Err(err.into()),
         }
     }
 
+    // generation を 1 増やして返す。書き込みは atomic (tmp + rename)。
+    pub fn next_generation(&self) -> Result<u64> {
+        let mut manifest = self.read_manifest()?;
+        manifest.generation = manifest
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("event generation exhausted"))?;
+        fs::create_dir_all(&self.dir)?;
+        atomic_write(
+            &self.manifest_path(),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(manifest.generation)
+    }
+
+    // 現 HEAD に紐付いた未承認 session を探す。
+    // invariant: 1 HEAD あたり approved.md 無しの session は最大 1 個。
+    // 破綻していた場合 (複数見つかった場合) は None を返し、呼び出し側で
+    // fresh start に倒す。
+    pub fn find_active_session(&self, head_hash: Option<&str>) -> Result<Option<PathBuf>> {
+        let head_part = head_hash.unwrap_or("unborn");
+        let prefix = format!("{head_part}-");
+        let entries = match fs::read_dir(self.sessions_dir()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("approved.md").exists() {
+                continue;
+            }
+            candidates.push(path);
+        }
+        Ok(match candidates.len() {
+            0 => None,
+            1 => candidates.pop(),
+            _ => None, // 破綻。fresh start に倒す。
+        })
+    }
+
+    // active session が存在すればその最新 round-NN/review.md を読む。
+    // 存在しない、または review 未提出なら失敗させる。`miel review` から使う。
     pub fn read_review(&self) -> Result<String> {
-        fs::read_to_string(self.review_path())
-            .context("no submitted review; submit one in the TUI first")
-    }
-
-    pub fn backup_active(&self, generation: u64) -> Result<PathBuf> {
-        let backup = self
-            .dir
-            .join("backups")
-            .join(format!("generation-{generation}"));
-        fs::create_dir_all(&backup)?;
-        if self.state_path().exists() {
-            fs::copy(self.state_path(), backup.join("state.json"))?;
+        let (metadata, body) = self
+            .read_event()
+            .context("no submitted review; submit one in the TUI first")?;
+        if !matches!(metadata.kind, EventKind::Review) {
+            bail!("no submitted review; submit one in the TUI first");
         }
-        for path in self.review_paths()? {
-            let name = path.file_name().context("review path has no file name")?;
-            fs::copy(&path, backup.join(name))?;
-        }
-        Ok(backup)
-    }
-
-    pub fn clear_reviews(&self) -> Result<()> {
-        for path in self.review_paths()? {
-            fs::remove_file(path)?;
-        }
-        Ok(())
+        Ok(body)
     }
 
     pub fn read_completion(&self) -> Result<Option<CompletionReport>> {
@@ -386,28 +449,6 @@ impl Runtime {
             receiver,
         })
     }
-
-    fn review_paths(&self) -> Result<Vec<PathBuf>> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-        };
-        Ok(entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name == "review.md"
-                            || name
-                                .strip_prefix("review.")
-                                .and_then(|name| name.strip_suffix(".md"))
-                                .is_some_and(|number| number.parse::<u64>().is_ok())
-                    })
-            })
-            .collect())
-    }
 }
 
 #[cfg(unix)]
@@ -428,14 +469,6 @@ fn lock_waiter(file: &File) -> Result<()> {
 #[cfg(not(unix))]
 fn lock_waiter(_file: &File) -> Result<()> {
     // 非 Unix 環境では create_new で取得済み。
-    Ok(())
-}
-
-fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    let file_name = path.file_name().context("path has no file name")?;
-    let temporary = path.with_file_name(format!(".{}.tmp", file_name.to_string_lossy()));
-    fs::write(&temporary, content)?;
-    fs::rename(temporary, path)?;
     Ok(())
 }
 
@@ -461,17 +494,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
-}
-
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), to.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -781,17 +803,35 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_runtime_directory() {
-        let state = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
-        let legacy = repo.path().join(".miel");
-        fs::create_dir(&legacy).unwrap();
-        fs::write(legacy.join("state.json"), "legacy").unwrap();
-        let runtime = Runtime::for_workdir(repo.path(), state.path()).unwrap();
+    fn next_generation_persists_across_runtime_instances() {
+        let (state, repo, runtime) = runtime();
+        assert_eq!(runtime.next_generation().unwrap(), 1);
+        assert_eq!(runtime.next_generation().unwrap(), 2);
+        let reloaded = Runtime::for_workdir(repo.path(), state.path()).unwrap();
+        assert_eq!(reloaded.next_generation().unwrap(), 3);
+    }
 
-        assert!(runtime.migrate_legacy(repo.path()).unwrap());
-        assert_eq!(fs::read_to_string(runtime.state_path()).unwrap(), "legacy");
-        assert!(!legacy.exists());
-        assert!(!runtime.migrate_legacy(repo.path()).unwrap());
+    #[test]
+    fn find_active_session_returns_the_only_unapproved_session_for_head() {
+        let (_state, _repo, runtime) = runtime();
+        let head = Some("abc123");
+        let approved = runtime.session_dir(head, "old1");
+        fs::create_dir_all(&approved).unwrap();
+        fs::write(approved.join("approved.md"), "").unwrap();
+        let active = runtime.session_dir(head, "live1");
+        fs::create_dir_all(&active).unwrap();
+        assert_eq!(runtime.find_active_session(head).unwrap(), Some(active));
+    }
+
+    #[test]
+    fn find_active_session_gives_up_when_invariant_broken() {
+        let (_state, _repo, runtime) = runtime();
+        let head = Some("abc123");
+        for id in ["one", "two"] {
+            fs::create_dir_all(runtime.session_dir(head, id)).unwrap();
+        }
+        // invariant を破って detached が 2 個ある場合は None を返し、
+        // 呼び出し側で fresh start に倒す。
+        assert_eq!(runtime.find_active_session(head).unwrap(), None);
     }
 }

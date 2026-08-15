@@ -10,6 +10,7 @@ mod skill;
 mod state;
 mod theme;
 mod ui;
+mod util;
 
 use std::io;
 use std::process::Command;
@@ -92,21 +93,14 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         return run_command(command, &runtime, &repo);
     }
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| anyhow::anyhow!("bare repository"))?;
-    let migrated = runtime.migrate_legacy(workdir)?;
     let files = git::collect_diff(&repo)?;
-    let store = state::Store::load(&runtime)?;
+    let store = state::Store::load(&runtime, git::head_id(&repo).as_deref())?;
     // OSC 11 応答に raw stdin を握るため ratatui::init() より先に呼ぶ。
     theme::init(resolve_theme_mode(cli.theme));
     let mut terminal = ratatui::init();
     let kitty_protocol = enable_keyboard_enhancement();
     let _ = execute!(io::stdout(), EnableMouseCapture);
     let mut app = App::new(kitty_protocol, repo, runtime, files, store);
-    if migrated {
-        app.status_message = Some("moved .miel state to XDG state directory".into());
-    }
 
     // fs watch は起動できなくても、手動リロードだけで動作を続ける。
     let (tx, rx) = mpsc::channel();

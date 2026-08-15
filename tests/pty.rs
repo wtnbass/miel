@@ -199,7 +199,13 @@ fn init_repository(path: &Path) {
 }
 
 fn find_state(state_home: &Path) -> Option<PathBuf> {
-    fs::read_dir(state_home.join("miel"))
+    // 新レイアウトの sessions/<head>-<id>/state.json を舐めて最新を返す。
+    let repo_dir = fs::read_dir(state_home.join("miel"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.join("sessions").is_dir())?;
+    fs::read_dir(repo_dir.join("sessions"))
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path().join("state.json"))

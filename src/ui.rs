@@ -767,9 +767,6 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     {
         right.push(format!("file {current}/{total} ").dim());
     }
-    if app.store.approved_diff_hash().is_some() {
-        right.push("approved ".fg(theme::added()).bold());
-    }
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
 }
@@ -941,7 +938,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), &dir.path().join("state-home")).unwrap();
-        let mut store = Store::load(&runtime).unwrap();
+        let mut store = Store::load(&runtime, None).unwrap();
         if let Some(body) = comment {
             store
                 .add("a.txt".into(), Anchor::File, body.into())

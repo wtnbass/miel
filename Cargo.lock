@@ -952,6 +952,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "terminal-colorsaurus",
+ "time",
  "two-face",
  "unicode-width",
 ]

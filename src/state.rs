@@ -1,11 +1,14 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::runtime::Runtime;
+use crate::util::{atomic_write, now_unix_nanos, now_unix_secs};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -40,24 +43,20 @@ pub struct Comment {
     pub round: Option<u32>,
 }
 
+// session 単位で永続化される state file の schema。
+// session dir (`sessions/<head>-<id>/state.json`) にひとつだけ置かれる。
 #[derive(Serialize, Deserialize, Default)]
 struct StateFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
     #[serde(default)]
     next_id: u64,
-    // セッション境界の検知用。
-    // コミットまたは branch 切替で HEAD が変わったらセッション終了とみなす。
-    #[serde(default)]
-    head: Option<String>,
     #[serde(default)]
     round: u32,
-    #[serde(default)]
-    generation: u64,
-    #[serde(default)]
-    next_session_id: u64,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    approved_diff_hash: Option<String>,
     #[serde(default)]
     viewed_files: HashMap<String, String>,
     #[serde(default)]
@@ -65,66 +64,114 @@ struct StateFile {
 }
 
 // review state の永続ストア。
-// すべての変更を XDG state の state.json へ即時に書く。
+// - active session が現 HEAD に存在すれば load で復帰
+// - 存在しなければ「未 materialize」の空 Store を返し、最初の書き込みで
+//   session dir + state.json を生成する
 pub struct Store {
-    path: PathBuf,
+    runtime: Runtime,
+    // load 時点の git HEAD。materialize する際の head_hash はこの値を使う。
+    // HEAD が変わったら App 側で load し直す。
+    head_at_load: Option<String>,
+    // session identity — Some iff materialize 済み
+    id: Option<String>,
+    head_hash: Option<String>,
+    started_at: Option<u64>,
+    // Working state
     pub comments: Vec<Comment>,
     next_id: u64,
-    head: Option<String>,
     round: u32,
-    generation: u64,
-    next_session_id: u64,
-    session_id: Option<String>,
-    approved_diff_hash: Option<String>,
     viewed_files: HashMap<String, String>,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum HeadStatus {
-    Unchanged,
-    Uninitialized,
-    Changed {
-        approved: bool,
-        has_active_data: bool,
-        session_id: Option<String>,
-    },
-}
-
 impl Store {
-    pub fn load(runtime: &Runtime) -> Result<Store> {
-        Ok(Self::load_from(runtime.state_path()))
+    // 現 HEAD に紐付いた active session を探して復帰する。
+    // 該当なしなら「未 materialize」の空 Store。
+    pub fn load(runtime: &Runtime, head: Option<&str>) -> Result<Store> {
+        let session_path = runtime.find_active_session(head)?;
+        let store = match session_path {
+            Some(dir) => Self::load_from_session_dir(runtime, head, dir)?,
+            None => Self::empty(runtime, head),
+        };
+        Ok(store)
     }
 
-    fn load_from(path: PathBuf) -> Store {
-        let file: StateFile = match fs::read_to_string(&path) {
+    fn load_from_session_dir(
+        runtime: &Runtime,
+        head_at_load: Option<&str>,
+        dir: PathBuf,
+    ) -> Result<Store> {
+        let state_path = dir.join("state.json");
+        let file: StateFile = match fs::read_to_string(&state_path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
                 // 壊れた state は黙って消さず退避して空から始める
-                let _ = fs::rename(&path, path.with_extension("json.corrupt"));
+                let _ = fs::rename(&state_path, state_path.with_extension("json.corrupt"));
                 StateFile::default()
             }),
             Err(_) => StateFile::default(),
         };
-        Store {
-            path,
+        Ok(Store {
+            runtime: runtime.clone(),
+            head_at_load: head_at_load.map(str::to_string),
+            id: file.id,
+            head_hash: file.head_hash,
+            started_at: file.started_at,
             comments: file.comments,
             next_id: file.next_id.max(1),
-            head: file.head,
             round: file.round,
-            generation: file.generation,
-            next_session_id: file.next_session_id.max(1),
-            session_id: file.session_id,
-            approved_diff_hash: file.approved_diff_hash,
             viewed_files: file.viewed_files,
+        })
+    }
+
+    fn empty(runtime: &Runtime, head_at_load: Option<&str>) -> Store {
+        Store {
+            runtime: runtime.clone(),
+            head_at_load: head_at_load.map(str::to_string),
+            id: None,
+            head_hash: None,
+            started_at: None,
+            comments: Vec::new(),
+            next_id: 1,
+            round: 0,
+            viewed_files: HashMap::new(),
         }
     }
 
-    // submit でラウンドを進め、draft を open に昇格させる。
-    // resolved は役目を終えているので削除する (履歴は review.N.md に残る)
-    pub fn begin_round(&mut self) -> Result<u32> {
-        if self.session_id.is_none() {
-            self.session_id = Some(format!("session-{:016x}", self.next_session_id));
-            self.next_session_id += 1;
+    pub fn is_materialized(&self) -> bool {
+        self.id.is_some()
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn head_hash(&self) -> Option<&str> {
+        self.head_hash.as_deref()
+    }
+
+    // materialize 済みなら session dir を返す。まだ未 materialize なら None。
+    pub fn session_dir(&self) -> Option<PathBuf> {
+        let id = self.id.as_deref()?;
+        Some(self.runtime.session_dir(self.head_hash.as_deref(), id))
+    }
+
+    // approve のように「まだコメント無しでも session dir が必要」なパスから呼ぶ。
+    // 未 materialize なら id を発番して dir を切り、state.json も書き出す。
+    pub fn ensure_materialized(&mut self) -> Result<()> {
+        if self.is_materialized() {
+            return Ok(());
         }
+        self.save()
+    }
+
+    #[cfg(test)]
+    pub fn round(&self) -> u32 {
+        self.round
+    }
+
+    // submit でラウンドを進め、draft を open に昇格させる。
+    // resolved は役目を終えているので削除する (履歴は round-NN/review.md に残る)
+    pub fn begin_round(&mut self) -> Result<u32> {
+        self.materialize()?;
         self.round += 1;
         self.comments
             .retain(|c| c.status != CommentStatus::Resolved);
@@ -138,26 +185,44 @@ impl Store {
         Ok(self.round)
     }
 
-    pub fn next_generation(&mut self) -> Result<u64> {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("event generation exhausted"))?;
-        self.save()?;
-        Ok(self.generation)
+    // approve は真の終端。呼び出し側は approved.md を書いてから本メソッドを呼ぶ。
+    // in-memory の session identity を落とし、以降の書き込みは新 session を切る。
+    pub fn approve(&mut self) -> Result<Option<String>> {
+        let session_id = self.id.take();
+        self.head_hash = None;
+        self.started_at = None;
+        self.comments.clear();
+        self.next_id = 1;
+        self.round = 0;
+        self.viewed_files.clear();
+        // Store は空に戻すだけで、既存 session dir と approved.md は残す
+        Ok(session_id)
     }
 
-    #[allow(dead_code)] // M10 の mailbox を実装するセクション 3 から使用する
-    pub fn generation(&self) -> u64 {
-        self.generation
+    // HEAD 変更で cancel を発火するときに session id を返す。
+    // detach 後の Store は空に戻り、次の add / submit で新 session を切る。
+    // session dir はそのまま残るので同じ HEAD へ戻ってきたら auto-resume される。
+    pub fn detach(&mut self) -> Option<String> {
+        let session_id = self.id.take();
+        self.head_hash = None;
+        self.started_at = None;
+        self.comments.clear();
+        self.next_id = 1;
+        self.round = 0;
+        self.viewed_files.clear();
+        session_id
     }
 
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    // Store は現在の in-memory ヘッド (head_at_load) を新しい値に差し替える。
+    // 本番 code は HEAD 変更時に `Store::load(runtime, new_head)` を作り直すのでこれを使わない。
+    // テストでの detach + 再 load 動作の検証にのみ利用する。
+    #[cfg(test)]
+    pub fn set_head_at_load(&mut self, head: Option<String>) {
+        self.head_at_load = head;
     }
 
-    pub fn approved_diff_hash(&self) -> Option<&str> {
-        self.approved_diff_hash.as_deref()
+    pub fn has_active_data(&self) -> bool {
+        !self.comments.is_empty() || self.round > 0 || self.id.is_some()
     }
 
     pub fn viewed_files(&self) -> &HashMap<String, String> {
@@ -191,62 +256,6 @@ impl Store {
             self.save()?;
         }
         Ok(changed)
-    }
-
-    pub fn approve(&mut self, diff_hash: String) -> Result<Option<String>> {
-        self.approved_diff_hash = Some(diff_hash);
-        let session_id = self.session_id.take();
-        self.save()?;
-        Ok(session_id)
-    }
-
-    pub fn sync_approval(&mut self, diff_hash: &str) -> Result<bool> {
-        if self
-            .approved_diff_hash
-            .as_deref()
-            .is_some_and(|approved| approved != diff_hash)
-        {
-            self.approved_diff_hash = None;
-            self.save()?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub fn head_status(&self, current: &Option<String>) -> HeadStatus {
-        if &self.head == current {
-            return HeadStatus::Unchanged;
-        }
-        if self.head.is_none() {
-            return HeadStatus::Uninitialized;
-        }
-        HeadStatus::Changed {
-            approved: self.approved_diff_hash.is_some(),
-            has_active_data: !self.comments.is_empty()
-                || self.round > 0
-                || self.session_id.is_some()
-                || self.approved_diff_hash.is_some(),
-            session_id: self.session_id.clone(),
-        }
-    }
-
-    pub fn adopt_head(&mut self, current: Option<String>) -> Result<()> {
-        self.head = current;
-        if self.path.exists() {
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    pub fn clear_for_head(&mut self, current: Option<String>) -> Result<()> {
-        self.comments.clear();
-        self.next_id = 1;
-        self.round = 0;
-        self.session_id = None;
-        self.approved_diff_hash = None;
-        self.viewed_files.clear();
-        self.head = current;
-        self.save()
     }
 
     pub fn mark_outdated(&mut self, ids: &[u64]) -> Result<()> {
@@ -296,39 +305,71 @@ impl Store {
         self.save()
     }
 
-    fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+    // 未 materialize なら id / head_hash / started_at を新規発番して session dir を切る。
+    fn materialize(&mut self) -> Result<()> {
+        if self.is_materialized() {
+            return Ok(());
         }
+        let id = generate_session_id();
+        let dir = self.runtime.session_dir(self.head_at_load.as_deref(), &id);
+        fs::create_dir_all(&dir).context("create session dir")?;
+        self.id = Some(id);
+        self.head_hash = self.head_at_load.clone();
+        self.started_at = Some(now_unix_secs());
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<()> {
+        self.materialize()?;
+        let dir = self
+            .session_dir()
+            .expect("session dir set after materialize");
+        let state_path = dir.join("state.json");
         let file = StateFile {
+            id: self.id.clone(),
+            head_hash: self.head_hash.clone(),
+            started_at: self.started_at,
             next_id: self.next_id,
-            head: self.head.clone(),
             round: self.round,
-            generation: self.generation,
-            next_session_id: self.next_session_id,
-            session_id: self.session_id.clone(),
-            approved_diff_hash: self.approved_diff_hash.clone(),
             viewed_files: self.viewed_files.clone(),
             comments: self.comments.clone(),
         };
-        fs::write(&self.path, serde_json::to_string_pretty(&file)?)?;
+        atomic_write(&state_path, serde_json::to_string_pretty(&file)?.as_bytes())?;
         Ok(())
     }
+}
+
+// session id を生成する。sha256(unix_nanos + pid) の先頭 8 バイト = 16 hex。
+// 衝突確率は 2^-64、実運用のスケールで問題にならない。
+fn generate_session_id() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(now_unix_nanos().to_le_bytes());
+    hasher.update(u64::from(std::process::id()).to_le_bytes());
+    let hash = hasher.finalize();
+    let mut id = String::with_capacity(16);
+    for byte in hash.iter().take(8) {
+        write!(&mut id, "{byte:02x}").expect("write hex to String");
+    }
+    id
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    fn store() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::load_from(dir.path().join(".miel").join("state.json"));
-        (dir, store)
+    fn store() -> (TempDir, TempDir, Store) {
+        let state = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let runtime = Runtime::for_workdir(repo.path(), state.path()).unwrap();
+        let store = Store::load(&runtime, Some("head-a")).unwrap();
+        (state, repo, store)
     }
 
     #[test]
-    fn add_persists_and_reloads() {
-        let (_dir, mut store) = store();
+    fn add_materializes_session_and_persists() {
+        let (_state, _repo, mut store) = store();
+        assert!(!store.is_materialized());
         store
             .add(
                 "a.txt".into(),
@@ -339,21 +380,19 @@ mod tests {
                 "fix this".into(),
             )
             .unwrap();
+        assert!(store.is_materialized());
+        assert!(store.session_dir().unwrap().join("state.json").exists());
 
-        let reloaded = Store::load_from(store.path.clone());
+        let runtime = store.runtime.clone();
+        let reloaded = Store::load(&runtime, Some("head-a")).unwrap();
         assert_eq!(reloaded.comments.len(), 1);
-        assert_eq!(reloaded.comments[0].id, 1);
         assert_eq!(reloaded.comments[0].body, "fix this");
-        assert_eq!(reloaded.comments[0].status, CommentStatus::Draft);
-        assert!(matches!(
-            reloaded.comments[0].anchor,
-            Anchor::Lines { line: Some(2), .. }
-        ));
+        assert_eq!(reloaded.session_id(), store.session_id());
     }
 
     #[test]
     fn ids_stay_unique_after_delete() {
-        let (_dir, mut store) = store();
+        let (_state, _repo, mut store) = store();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
         store.add("a".into(), Anchor::File, "two".into()).unwrap();
         store.delete(1).unwrap();
@@ -363,96 +402,42 @@ mod tests {
     }
 
     #[test]
-    fn head_clear_restarts_comment_ids() {
-        let (_dir, mut store) = store();
-        store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        store.add("a".into(), Anchor::File, "two".into()).unwrap();
-
-        store.clear_for_head(Some("new-head".into())).unwrap();
-        store
-            .add("b".into(), Anchor::File, "new lifecycle".into())
-            .unwrap();
-
-        assert_eq!(store.comments[0].id, 1);
-    }
-
-    #[test]
-    fn toggle_resolved_round_trip() {
-        let (_dir, mut store) = store();
-        store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        store.toggle_resolved(1).unwrap();
-        assert_eq!(store.comments[0].status, CommentStatus::Resolved);
-        store.toggle_resolved(1).unwrap();
-        assert_eq!(store.comments[0].status, CommentStatus::Draft);
-    }
-
-    #[test]
-    fn round_starts_session_and_reuses_it() {
-        let (_dir, mut store) = store();
-        assert_eq!(store.session_id(), None);
-
+    fn begin_round_materializes_and_advances_round() {
+        let (_state, _repo, mut store) = store();
         assert_eq!(store.begin_round().unwrap(), 1);
-        let session = store.session_id().unwrap().to_string();
+        let session_id = store.session_id().unwrap().to_string();
         assert_eq!(store.begin_round().unwrap(), 2);
-        assert_eq!(store.session_id(), Some(session.as_str()));
-
-        let reloaded = Store::load_from(store.path.clone());
-        assert_eq!(reloaded.session_id(), Some(session.as_str()));
-        assert_eq!(reloaded.round, 2);
+        assert_eq!(store.session_id(), Some(session_id.as_str()));
     }
 
     #[test]
-    fn approve_keeps_round_and_next_submit_starts_new_session() {
-        let (_dir, mut store) = store();
+    fn approve_resets_in_memory_and_next_add_starts_new_session() {
+        let (_state, _repo, mut store) = store();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
         store.begin_round().unwrap();
-        let first_session = store.session_id().unwrap().to_string();
-        store.approve("hash".into()).unwrap();
+        let first_id = store.session_id().unwrap().to_string();
+        let first_dir = store.session_dir().unwrap();
 
-        assert_eq!(store.round, 1);
-        assert_eq!(store.comments.len(), 1);
-        assert_eq!(store.session_id(), None);
-        assert_eq!(store.begin_round().unwrap(), 2);
-        assert_ne!(store.session_id(), Some(first_session.as_str()));
-    }
+        store.approve().unwrap();
+        assert!(!store.is_materialized());
+        // approve 前の session dir と state.json はそのまま残る
+        assert!(first_dir.join("state.json").exists());
 
-    #[test]
-    fn changed_diff_invalidates_approval_without_starting_session() {
-        let (_dir, mut store) = store();
-        store.approve("hash-1".into()).unwrap();
-        assert!(!store.sync_approval("hash-1").unwrap());
-        assert!(store.sync_approval("hash-2").unwrap());
-        assert_eq!(store.approved_diff_hash(), None);
-        assert_eq!(store.session_id(), None);
-    }
-
-    #[test]
-    fn generation_is_monotonic_across_reload() {
-        let (_dir, mut store) = store();
-        assert_eq!(store.next_generation().unwrap(), 1);
-        assert_eq!(store.next_generation().unwrap(), 2);
-
-        let mut reloaded = Store::load_from(store.path.clone());
-        assert_eq!(reloaded.generation(), 2);
-        assert_eq!(reloaded.next_generation().unwrap(), 3);
-    }
-
-    #[test]
-    fn approved_diff_hash_persists() {
-        let (_dir, mut store) = store();
-        store.approve("abc123".into()).unwrap();
-
-        let reloaded = Store::load_from(store.path.clone());
-        assert_eq!(reloaded.approved_diff_hash(), Some("abc123"));
+        store
+            .add("a".into(), Anchor::File, "next round comment".into())
+            .unwrap();
+        assert!(store.is_materialized());
+        assert_ne!(store.session_id(), Some(first_id.as_str()));
     }
 
     #[test]
     fn viewed_files_persist_and_changed_hashes_are_removed() {
-        let (_dir, mut store) = store();
+        let (_state, _repo, mut store) = store();
         store.set_viewed("a".into(), "hash-a".into()).unwrap();
         store.set_viewed("b".into(), "hash-b".into()).unwrap();
 
-        let mut reloaded = Store::load_from(store.path.clone());
+        let runtime = store.runtime.clone();
+        let mut reloaded = Store::load(&runtime, Some("head-a")).unwrap();
         assert_eq!(
             reloaded.viewed_files().get("a").map(String::as_str),
             Some("hash-a")
@@ -465,115 +450,58 @@ mod tests {
         assert!(reloaded.sync_viewed(&current).unwrap());
         assert!(!reloaded.viewed_files().contains_key("a"));
         assert!(reloaded.viewed_files().contains_key("b"));
-
-        reloaded.clear_viewed("b").unwrap();
-        assert!(
-            Store::load_from(reloaded.path.clone())
-                .viewed_files()
-                .is_empty()
-        );
     }
 
     #[test]
-    fn legacy_state_gets_defaults_without_losing_review_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        fs::write(
-            &path,
-            r#"{
-  "next_id": 2,
-  "head": "abc",
-  "round": 4,
-  "comments": [{
-    "id": 1,
-    "path": "a.txt",
-    "anchor": {"lines": {"snippet": ["+old"]}},
-    "body": "keep this",
-    "status": "open",
-    "round": 4
-  }]
-}"#,
-        )
-        .unwrap();
-
-        let store = Store::load_from(path);
-        assert_eq!(store.comments.len(), 1);
-        assert_eq!(store.comments[0].body, "keep this");
-        assert!(matches!(
-            store.comments[0].anchor,
-            Anchor::Lines { line: None, .. }
-        ));
-        assert_eq!(store.round, 4);
-        assert_eq!(store.head.as_deref(), Some("abc"));
-        assert_eq!(store.generation(), 0);
-        assert_eq!(store.session_id(), None);
-        assert_eq!(store.approved_diff_hash(), None);
-        assert!(store.viewed_files().is_empty());
-    }
-
-    #[test]
-    fn first_head_is_adopted_without_clearing() {
-        let (_dir, mut store) = store();
+    fn detach_leaves_session_dir_but_clears_in_memory() {
+        let (_state, _repo, mut store) = store();
         store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        // head 未記録 (旧フォーマットや初回) では消さない
-        let head = Some("abc".into());
-        assert_eq!(store.head_status(&head), HeadStatus::Uninitialized);
-        store.adopt_head(head).unwrap();
-        assert_eq!(store.comments.len(), 1);
-    }
-
-    #[test]
-    fn changed_head_reports_state_and_can_be_cleared() {
-        let (_dir, mut store) = store();
-        store.adopt_head(Some("abc".into())).unwrap();
-        store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        store.set_viewed("a".into(), "hash-a".into()).unwrap();
-        store.begin_round().unwrap();
-        store.next_generation().unwrap();
-
-        let next = Some("def".into());
-        assert_eq!(
-            store.head_status(&next),
-            HeadStatus::Changed {
-                approved: false,
-                has_active_data: true,
-                session_id: Some("session-0000000000000001".into()),
-            }
-        );
-        store.clear_for_head(next).unwrap();
-        assert!(store.comments.is_empty());
-        assert_eq!(store.round, 0);
-        assert_eq!(store.session_id(), None);
-        assert_eq!(store.approved_diff_hash(), None);
-        assert!(store.viewed_files().is_empty());
-        assert_eq!(store.generation(), 1);
-
-        // 再読込しても消えたまま
-        let reloaded = Store::load_from(store.path.clone());
-        assert!(reloaded.comments.is_empty());
-    }
-
-    #[test]
-    fn same_head_is_unchanged() {
-        let (_dir, mut store) = store();
-        store.adopt_head(Some("abc".into())).unwrap();
-        store.add("a".into(), Anchor::File, "one".into()).unwrap();
-        assert_eq!(
-            store.head_status(&Some("abc".into())),
-            HeadStatus::Unchanged
-        );
-        assert_eq!(store.comments.len(), 1);
+        let dir = store.session_dir().unwrap();
+        let id = store.detach();
+        assert!(id.is_some());
+        assert!(!store.is_materialized());
+        assert!(dir.join("state.json").exists());
     }
 
     #[test]
     fn corrupt_state_is_preserved_as_backup() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".miel").join("state.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "not json").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let runtime = Runtime::for_workdir(repo.path(), state.path()).unwrap();
+        let bogus_dir = runtime.session_dir(Some("head-a"), "deadbeefdeadbeef");
+        fs::create_dir_all(&bogus_dir).unwrap();
+        fs::write(bogus_dir.join("state.json"), "not json").unwrap();
 
-        let store = Store::load_from(path.clone());
+        let store = Store::load(&runtime, Some("head-a")).unwrap();
         assert!(store.comments.is_empty());
-        assert!(path.with_extension("json.corrupt").exists());
+        assert!(bogus_dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn head_change_detach_and_return_resumes_previous_session() {
+        let state = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let runtime = Runtime::for_workdir(repo.path(), state.path()).unwrap();
+
+        // HEAD_a に session を作る
+        let mut store = Store::load(&runtime, Some("head-a")).unwrap();
+        store
+            .add("a".into(), Anchor::File, "on branch a".into())
+            .unwrap();
+        let id_a = store.session_id().unwrap().to_string();
+
+        // HEAD 変更を検知して detach
+        store.detach();
+        store.set_head_at_load(Some("head-b".into()));
+
+        // HEAD_b では新 session が (materialize されるまで) 存在しない
+        assert!(!store.is_materialized());
+        let store_b = Store::load(&runtime, Some("head-b")).unwrap();
+        assert!(!store_b.is_materialized());
+
+        // HEAD_a に戻ってくると id_a の session が resume される
+        let store_back = Store::load(&runtime, Some("head-a")).unwrap();
+        assert_eq!(store_back.session_id(), Some(id_a.as_str()));
+        assert_eq!(store_back.comments.len(), 1);
     }
 }

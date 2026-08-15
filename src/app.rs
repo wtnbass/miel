@@ -16,7 +16,8 @@ use crate::git::{self, FileDiff, StageState};
 use crate::highlight::{FileHighlight, HighlightService};
 use crate::review::{self, Entry};
 use crate::runtime::{CompletionReport, Runtime};
-use crate::state::{Anchor, Comment, CommentStatus, HeadStatus, Store};
+use crate::state::{Anchor, Comment, CommentStatus, Store};
+use crate::util::{atomic_write, now_iso8601_utc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
@@ -324,47 +325,51 @@ impl App {
         app
     }
 
-    // HEAD が変わっていたら前セッションを backup / terminal event の規則で閉じる。
+    // 現 HEAD が Store の head_at_load と同じなら何もしない。
+    // 違っていたら現 session を detach (cancelled event を発火して session dir はそのまま残す)、
+    // 新 HEAD に紐付いた session が存在すれば auto-resume する。
     fn sync_session(&mut self) {
         let head = git::head_id(&self.repo);
-        let result = match self.store.head_status(&head) {
-            HeadStatus::Unchanged => Ok(None),
-            HeadStatus::Uninitialized => self.store.adopt_head(head).map(|()| None),
-            HeadStatus::Changed {
-                approved,
-                has_active_data,
-                session_id,
-            } => (|| {
-                if has_active_data && !approved {
-                    let generation = self.store.next_generation()?;
-                    self.runtime.backup_active(generation)?;
-                    if let Some(session_id) = session_id {
-                        let body = render_cancelled(generation, &session_id, head.as_deref());
-                        let metadata = EventMetadata::new(
-                            generation,
-                            EventKind::Cancelled,
-                            &body,
-                            Some(session_id),
-                            None,
-                        );
-                        self.runtime.publish_event(&metadata, &body)?;
-                    }
+        if self.store.head_hash() == head.as_deref() && self.store.is_materialized() {
+            return;
+        }
+        // HEAD が (少なくとも Store 視点では) 変わったので detach する
+        let detached_message = if self.store.has_active_data() {
+            let session_id = self.store.detach();
+            if let Some(session_id) = session_id {
+                let result = (|| -> anyhow::Result<()> {
+                    let generation = self.runtime.next_generation()?;
+                    let body = render_cancelled(generation, &session_id, head.as_deref());
+                    let metadata = EventMetadata::new(
+                        generation,
+                        EventKind::Cancelled,
+                        &body,
+                        Some(session_id),
+                        None,
+                    );
+                    self.runtime.publish_event(&metadata, &body)?;
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    self.status_message = Some(format!("HEAD change publish failed: {err}"));
+                    return;
                 }
-                self.runtime.clear_reviews()?;
-                self.store.clear_for_head(head)?;
-                Ok(Some(if approved {
-                    "HEAD changed — approved review state cleared"
-                } else if has_active_data {
-                    "HEAD changed — review state backed up and cancelled"
-                } else {
-                    "HEAD changed — review state cleared"
-                }))
-            })(),
+                Some("HEAD changed — previous session detached")
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        match result {
-            Ok(Some(message)) => self.status_message = Some(message.into()),
-            Ok(None) => {}
-            Err(err) => self.status_message = Some(format!("HEAD cleanup failed: {err}")),
+        // 新 HEAD で auto-resume を試す
+        match Store::load(&self.runtime, head.as_deref()) {
+            Ok(store) => {
+                self.store = store;
+                if let Some(msg) = detached_message {
+                    self.status_message = Some(msg.into());
+                }
+            }
+            Err(err) => self.status_message = Some(format!("session reload failed: {err}")),
         }
     }
 
@@ -1427,14 +1432,33 @@ impl App {
     }
 
     fn do_approve(&mut self) {
-        let result = (|| {
+        let result = (|| -> anyhow::Result<()> {
             let diff_hash = git::diff_hash(&self.repo, &self.all_files)?;
-            let session_id = self.store.approve(diff_hash)?;
-            let generation = self.store.next_generation()?;
+            let generation = self.runtime.next_generation()?;
+            // submit を挟まず approve するケース (指摘なしで「良し」) を含むため、
+            // session dir が無ければ強制的に materialize する。
+            self.store.ensure_materialized()?;
+            let session_dir = self
+                .store
+                .session_dir()
+                .expect("session materialized above");
+            let session_id = self.store.session_id().map(str::to_string);
+            let head = self.store.head_hash().map(str::to_string);
             let body = render_approved(generation, session_id.as_deref());
-            let metadata =
-                EventMetadata::new(generation, EventKind::Approved, &body, session_id, None);
-            self.runtime.publish_event(&metadata, &body)
+            // approved.md は event body の echo + audit 用 frontmatter augment
+            let approved_body =
+                render_approved_marker(&body, head.as_deref(), &diff_hash, now_iso8601_utc());
+            atomic_write(&session_dir.join("approved.md"), approved_body.as_bytes())?;
+            let metadata = EventMetadata::new(
+                generation,
+                EventKind::Approved,
+                &body,
+                session_id.clone(),
+                None,
+            );
+            self.runtime.publish_event(&metadata, &body)?;
+            self.store.approve()?;
+            Ok(())
         })();
         match result {
             Ok(()) => self.status_message = Some("approved current changes".into()),
@@ -1501,11 +1525,6 @@ impl App {
 
     fn set_all_files(&mut self, files: Vec<FileDiff>) {
         let display_files = files.clone();
-        match git::diff_hash(&self.repo, &files).and_then(|hash| self.store.sync_approval(&hash)) {
-            Ok(true) => self.status_message = Some("changes since approval".into()),
-            Ok(false) => {}
-            Err(err) => self.status_message = Some(format!("approval check failed: {err}")),
-        }
         self.all_files = files;
         let current_hashes: anyhow::Result<HashMap<String, String>> = self
             .all_files
@@ -1626,7 +1645,7 @@ impl App {
             }
         };
         let entries = self.build_review_entries(round);
-        let generation = match self.store.next_generation() {
+        let generation = match self.runtime.next_generation() {
             Ok(generation) => generation,
             Err(err) => {
                 self.status_message = Some(format!("state save failed: {err}"));
@@ -1636,22 +1655,28 @@ impl App {
         let session_id = self
             .store
             .session_id()
-            .expect("begin_round starts a session")
+            .expect("begin_round materializes a session")
             .to_string();
-        match review::write_review(self.runtime.dir(), generation, &session_id, round, &entries)
-            .and_then(|path| {
-                let body = std::fs::read_to_string(&path)?;
-                let metadata = EventMetadata::new(
-                    generation,
-                    EventKind::Review,
-                    &body,
-                    Some(session_id),
-                    Some(round),
-                );
-                self.runtime.publish_event(&metadata, &body)?;
-                Ok(path)
-            }) {
-            Ok(_) => {
+        let head = self.store.head_hash().map(str::to_string);
+        let result = (|| -> anyhow::Result<()> {
+            let body = review::render_review(generation, &session_id, round, &entries);
+            // session dir / round-NN/review.md へ echo。TUI が single writer
+            // なので atomic write のみで tear-detection は不要。
+            let round_dir = self.runtime.round_dir(head.as_deref(), &session_id, round);
+            std::fs::create_dir_all(&round_dir)?;
+            atomic_write(&round_dir.join("review.md"), body.as_bytes())?;
+            let metadata = EventMetadata::new(
+                generation,
+                EventKind::Review,
+                &body,
+                Some(session_id),
+                Some(round),
+            );
+            self.runtime.publish_event(&metadata, &body)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
                 self.status_message = Some(format!(
                     "submitted review (round {round}, {} comments)",
                     entries.len()
@@ -1665,6 +1690,9 @@ impl App {
     pub fn poll_agent_done(&mut self) {
         match self.runtime.read_completion() {
             Ok(Some(report)) => {
+                // agent が指した round の done.md へ echo。session/round が
+                // 不明 (旧 agent など) または現 session と一致しない場合は skip。
+                self.echo_done_marker(&report);
                 self.fs_changed = true;
                 self.agent_done = true;
                 self.agent_report = Some(report);
@@ -1673,6 +1701,27 @@ impl App {
             Err(err) => {
                 self.status_message = Some(format!("agent report read failed: {err}"));
             }
+        }
+    }
+
+    fn echo_done_marker(&mut self, report: &CompletionReport) {
+        let Some(round) = report.round else {
+            return;
+        };
+        let Some(session_id) = self.store.session_id().map(str::to_string) else {
+            return;
+        };
+        if report.session_id.as_deref() != Some(session_id.as_str()) {
+            return;
+        }
+        let head = self.store.head_hash().map(str::to_string);
+        let round_dir = self.runtime.round_dir(head.as_deref(), &session_id, round);
+        let body = render_done_marker(report, &now_iso8601_utc());
+        let result = std::fs::create_dir_all(&round_dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| atomic_write(&round_dir.join("done.md"), body.as_bytes()));
+        if let Err(err) = result {
+            self.status_message = Some(format!("done.md write failed: {err}"));
         }
     }
 
@@ -2041,6 +2090,57 @@ fn nearest_line_in_containing_hunk(file: &FileDiff, hint: u32) -> Option<(usize,
         .map(|(_, hunk_index, line_index)| (hunk_index, line_index))
 }
 
+// approve event 本文の echo に、audit 用の frontmatter を augment する。
+// event 側の本文 (---miel-event: approved... ここが本体--- 見出し + 本文) の
+// 先頭 frontmatter を差し替えて head_hash / approved_at / approved_diff_hash を刻む。
+fn render_approved_marker(
+    approved_body: &str,
+    head: Option<&str>,
+    approved_diff_hash: &str,
+    approved_at: String,
+) -> String {
+    // event body: "---\n<frontmatter>\n---\n\n# Approved\n..."
+    // frontmatter 本文を parse せず、単純に区切り "---\n" ... "\n---\n" の中身
+    // を書き換える。event 側で確実にこの形式で吐かれる前提。
+    let mut out = String::from("---\n");
+    if let Some(rest) = approved_body.strip_prefix("---\n")
+        && let Some((frontmatter, tail)) = rest.split_once("\n---\n")
+    {
+        out.push_str(frontmatter);
+        out.push('\n');
+        if let Some(head) = head {
+            out.push_str(&format!("head: {head}\n"));
+        }
+        out.push_str(&format!("approved_at: {approved_at}\n"));
+        out.push_str(&format!("approved_diff_hash: {approved_diff_hash}\n"));
+        out.push_str("---\n");
+        out.push_str(tail);
+        return out;
+    }
+    // 想定外の形式は event body をそのまま返す (frontmatter augment 諦め)
+    approved_body.to_string()
+}
+
+fn render_done_marker(report: &CompletionReport, done_at: &str) -> String {
+    let mut out = String::from("---\nmiel-event: done\n");
+    if let Some(session_id) = &report.session_id {
+        out.push_str(&format!("session: {session_id}\n"));
+    }
+    out.push_str(&format!("generation: {}\n", report.generation));
+    if let Some(round) = report.round {
+        out.push_str(&format!("round: {round}\n"));
+    }
+    out.push_str(&format!("done_at: {done_at}\n"));
+    out.push_str("---\n\n# Done\n\n");
+    if let Some(message) = &report.message {
+        out.push_str(message);
+        if !message.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2087,9 +2187,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), &dir.path().join("state-home")).unwrap();
-        let store = Store::load(&runtime).unwrap();
+        let store = Store::load(&runtime, None).unwrap();
         let app = App::new(false, repo, runtime, files, store);
         (dir, app)
+    }
+
+    // 現アクティブ session の round-NN/review.md path を組み立てるテスト用ヘルパ。
+    fn round_review_path(app: &App, round: u32) -> PathBuf {
+        let session_id = app.store.session_id().expect("session materialized");
+        let head = app.store.head_hash();
+        app.runtime
+            .round_dir(head, session_id, round)
+            .join("review.md")
     }
 
     fn commit_file(repo: &Repository, path: &str, message: &str) {
@@ -2120,7 +2229,7 @@ mod tests {
         std::fs::write(dir.path().join("a"), "two\n").unwrap();
         let files = git::collect_diff(&repo).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
-        let store = Store::load(&runtime).unwrap();
+        let store = Store::load(&runtime, None).unwrap();
         let app = App::new(false, repo, runtime, files, store);
         (dir, state, app)
     }
@@ -2137,7 +2246,7 @@ mod tests {
         std::fs::write(dir.path().join("a"), "two\n").unwrap();
         let files = git::collect_diff(&repo).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
-        let store = Store::load(&runtime).unwrap();
+        let store = Store::load(&runtime, None).unwrap();
         let app = App::new(false, repo, runtime, files, store);
         (dir, state, app)
     }
@@ -2391,7 +2500,7 @@ mod tests {
         let repo = Repository::open(dir.path()).unwrap();
         let files = git::collect_diff(&repo).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
-        let store = Store::load(&runtime).unwrap();
+        let store = Store::load(&runtime, None).unwrap();
         let app = App::new(false, repo, runtime, files, store);
 
         assert!(app.is_file_viewed(0));
@@ -2727,7 +2836,7 @@ mod tests {
 
         assert!(app.input.is_none());
         assert_eq!(app.store.comments[0].body, "h");
-        assert!(app.runtime.state_path().exists());
+        assert!(app.store.is_materialized());
     }
 
     #[test]
@@ -2902,22 +3011,24 @@ mod tests {
 
         assert_eq!(app.store.comments[0].status, CommentStatus::Open);
         assert_eq!(app.store.comments[0].round, Some(1));
-        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
+        let round1 = round_review_path(&app, 1);
+        let text = std::fs::read_to_string(&round1).unwrap();
         assert!(text.contains("# Review (round 1)"));
         assert!(text.contains("## a"));
         assert!(text.contains("```diff\n+x1\n```"));
         assert!(text.contains("> fix this"));
 
-        // 2 巡目: open が持ち越しとして含まれ、旧版がローテーションされる
+        // 2 巡目: open が持ち越しとして含まれる。round-01 は残ったまま。
         app.store
             .add("a".into(), Anchor::File, "second".into())
             .unwrap();
         app.submit();
-        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
+        let round2 = round_review_path(&app, 2);
+        let text = std::fs::read_to_string(&round2).unwrap();
         assert!(text.contains("# Review (round 2)"));
         assert!(text.contains("carried over from round 1"));
         assert!(text.contains("> second"));
-        assert!(app.runtime.dir().join("review.1.md").exists());
+        assert!(round1.exists());
     }
 
     #[test]
@@ -2929,7 +3040,8 @@ mod tests {
         app.store.toggle_resolved(1).unwrap();
         app.submit();
         assert!(app.status_message.as_deref() == Some("no comments to submit"));
-        assert!(!app.runtime.review_path().exists());
+        // materialize はしていても、submit 未達で round dir は存在しない。
+        assert!(app.store.round() == 0);
     }
 
     #[test]
@@ -2954,7 +3066,8 @@ mod tests {
 
         // outdated も次の submit に含まれる
         app.submit();
-        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
+        let round = app.store.round();
+        let text = std::fs::read_to_string(round_review_path(&app, round)).unwrap();
         assert!(text.contains("outdated (target lines not found in current diff)"));
     }
 
@@ -2999,7 +3112,7 @@ mod tests {
 
         assert_eq!(app.store.comments.len(), 1);
         assert_eq!(app.store.comments[0].body, "keep");
-        let text = std::fs::read_to_string(app.runtime.review_path()).unwrap();
+        let text = std::fs::read_to_string(round_review_path(&app, 1)).unwrap();
         assert!(text.contains("> keep"));
         assert!(!text.contains("> done"));
     }
@@ -3056,7 +3169,9 @@ mod tests {
             app.status_message.as_deref(),
             Some("approved current changes")
         );
-        assert!(app.store.approved_diff_hash().is_some());
+        // approve は真の終端。store は unmaterialized に戻り、次の add で
+        // 新 session が始まる。
+        assert!(!app.store.is_materialized());
         let (event, body) = app.runtime.read_event().unwrap();
         assert_eq!(event.kind, EventKind::Approved);
         assert!(body.contains("miel-event: approved"));
@@ -3091,50 +3206,54 @@ mod tests {
     }
 
     #[test]
-    fn head_change_before_approve_backs_up_and_cancels_session() {
+    fn head_change_before_approve_detaches_session_and_fires_cancelled_event() {
         let (_dir, _state, mut app) = committed_app();
         app.store
             .add("a".into(), Anchor::File, "review this".into())
             .unwrap();
+        let session_dir = app.store.session_dir().unwrap();
         app.submit();
         commit_file(&app.repo, "a", "external commit");
 
         app.reload();
 
+        // Store は fresh HEAD で auto-resume 候補が無いので空
         assert!(app.store.comments.is_empty());
-        assert!(!app.runtime.review_path().exists());
-        let backups = app.runtime.dir().join("backups");
-        let backup = std::fs::read_dir(backups)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert!(backup.join("state.json").exists());
-        assert!(backup.join("review.md").exists());
+        // 旧 session dir は残り続け、round-01/review.md も残る
+        assert!(session_dir.join("state.json").exists());
+        assert!(session_dir.join("round-01").join("review.md").exists());
+        // approved.md は付かない (detached は Approve と別)
+        assert!(!session_dir.join("approved.md").exists());
         let (event, body) = app.runtime.read_event().unwrap();
         assert_eq!(event.kind, EventKind::Cancelled);
         assert!(body.contains("これは Approve ではない"));
     }
 
     #[test]
-    fn head_change_after_approve_clears_without_backup() {
+    fn head_change_after_approve_does_not_fire_cancelled_event() {
         let (_dir, _state, mut app) = committed_app();
         app.store
             .add("a".into(), Anchor::File, "review this".into())
             .unwrap();
+        let approved_session_dir = app.store.session_dir().unwrap();
         app.submit();
         app.approve();
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(!app.store.comments.is_empty());
-        assert!(app.runtime.review_path().exists());
-        commit_file(&app.repo, "a", "approved commit");
+        // approve は真の終端 — store は unmaterialized、approved.md は付いている
+        assert!(!app.store.is_materialized());
+        assert!(approved_session_dir.join("approved.md").exists());
+        let approve_generation = app.runtime.read_event().unwrap().0.generation;
 
+        commit_file(&app.repo, "a", "approved commit");
         app.reload();
 
+        // HEAD 変更で cancelled は発火しない (store は既に空)
         assert!(app.store.comments.is_empty());
-        assert!(!app.runtime.review_path().exists());
-        assert!(!app.runtime.dir().join("backups").exists());
+        assert_eq!(
+            app.runtime.read_event().unwrap().0.generation,
+            approve_generation
+        );
+        assert!(approved_session_dir.join("approved.md").exists());
     }
 
     #[test]

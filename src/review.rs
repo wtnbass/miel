@@ -1,7 +1,4 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use anyhow::Result;
+// review event 本文を組み立てる。session dir への書き出しは呼び出し側が担う。
 
 // レビューファイルの 1 コメント分。並び順は呼び出し側 (app) が決める
 pub struct Entry {
@@ -17,32 +14,8 @@ pub struct Entry {
     pub outdated: bool,
 }
 
-// review.md をローテーションして最新レビューを書き出す。
-pub fn write_review(
-    miel_dir: &Path,
-    generation: u64,
-    session_id: &str,
-    round: u32,
-    entries: &[Entry],
-) -> Result<PathBuf> {
-    fs::create_dir_all(miel_dir)?;
-    rotate(miel_dir)?;
-    let has_previous = miel_dir.join("review.1.md").exists();
-    let path = miel_dir.join("review.md");
-    fs::write(
-        &path,
-        render(generation, session_id, round, entries, has_previous),
-    )?;
-    Ok(path)
-}
-
-fn render(
-    generation: u64,
-    session_id: &str,
-    round: u32,
-    entries: &[Entry],
-    has_previous: bool,
-) -> String {
+pub fn render_review(generation: u64, session_id: &str, round: u32, entries: &[Entry]) -> String {
+    let has_previous = round > 1;
     let mut out = format!(
         "---\nmiel-event: review\nsession: {session_id}\ngeneration: {generation}\nround: {round}\n---\n\n# Review (round {round})\n"
     );
@@ -86,30 +59,10 @@ fn render(
 
     out.push_str("\n---\n");
     if has_previous {
-        out.push_str("\nPrevious review rounds are preserved in the review history.\n");
+        out.push_str("\nPrevious review rounds are preserved in the session directory.\n");
     }
     out.push_str("\nDo not stage or commit changes while addressing this review.\n");
     out
-}
-
-// review.md → review.1.md → review.2.md → … (数字が大きいほど古い)
-fn rotate(dir: &Path) -> Result<()> {
-    if !dir.join("review.md").exists() {
-        return Ok(());
-    }
-    let mut n = 1;
-    while dir.join(format!("review.{n}.md")).exists() {
-        n += 1;
-    }
-    while n > 1 {
-        fs::rename(
-            dir.join(format!("review.{}.md", n - 1)),
-            dir.join(format!("review.{n}.md")),
-        )?;
-        n -= 1;
-    }
-    fs::rename(dir.join("review.md"), dir.join("review.1.md"))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -131,7 +84,7 @@ mod tests {
     #[test]
     fn renders_sections_and_quotes() {
         let entries = vec![entry("src/a.rs", "fix this\nand that")];
-        let text = render(9, "session-1", 2, &entries, false);
+        let text = render_review(9, "session-1", 2, &entries);
         assert!(text.starts_with(
             "---\nmiel-event: review\nsession: session-1\ngeneration: 9\nround: 2\n---\n\n# Review (round 2)\n"
         ));
@@ -139,7 +92,7 @@ mod tests {
         assert!(text.contains("\n### src/a.rs:42-43 {#comment-7}\n"));
         assert!(text.contains("```diff\n+foo\n+bar\n```"));
         assert!(text.contains("> fix this\n> and that\n"));
-        assert!(!text.contains("Previous review rounds"));
+        assert!(text.contains("Previous review rounds"));
         assert!(text.contains("Do not stage or commit changes while addressing this review."));
     }
 
@@ -154,25 +107,16 @@ mod tests {
             carried_from: Some(1),
             outdated: false,
         }];
-        let text = render(9, "session-1", 2, &entries, true);
+        let text = render_review(9, "session-1", 2, &entries);
         assert!(text.contains("### src/a.rs (whole file) — carried over from round 1"));
         assert!(text.contains("> このファイルを分割する"));
-        assert!(text.contains("Previous review rounds are preserved in the review history."));
+        assert!(text.contains("Previous review rounds are preserved in the session directory."));
     }
 
     #[test]
-    fn rotation_shifts_old_reviews() {
-        let dir = tempfile::tempdir().unwrap();
-        write_review(dir.path(), 1, "session-1", 1, &[entry("a", "one")]).unwrap();
-        write_review(dir.path(), 2, "session-1", 2, &[entry("a", "two")]).unwrap();
-        write_review(dir.path(), 3, "session-1", 3, &[entry("a", "three")]).unwrap();
-
-        let latest = fs::read_to_string(dir.path().join("review.md")).unwrap();
-        let one = fs::read_to_string(dir.path().join("review.1.md")).unwrap();
-        let two = fs::read_to_string(dir.path().join("review.2.md")).unwrap();
-        assert!(latest.contains("round 3"));
-        assert!(one.contains("round 2"));
-        assert!(two.contains("round 1"));
-        assert!(latest.contains("Previous review rounds"));
+    fn round_1_does_not_reference_previous() {
+        let entries = vec![entry("a", "one")];
+        let text = render_review(1, "session-1", 1, &entries);
+        assert!(!text.contains("Previous review rounds"));
     }
 }
