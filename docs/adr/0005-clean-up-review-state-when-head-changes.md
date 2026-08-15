@@ -1,6 +1,6 @@
 # ADR 0005: HEAD 変更時に review state を整理する
 
-- 状態: Accepted
+- 状態: Superseded by [ADR 0020](0020-session-primary-review-history-layout.md)
 - 決定日: 2026-07-22
 
 ## 背景
