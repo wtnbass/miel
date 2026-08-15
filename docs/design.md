@@ -263,7 +263,9 @@ Nix flake は package、app、overlay、development shell を提供する。
 ## モジュール境界
 
 - `src/main.rs` は端末 setup、TUI event loop、agent 向け subcommand の入口を担う。
-- `src/app.rs` はアプリ状態、キー処理、Approve、HEAD 変更時の cleanup を担う。
+- `src/app.rs` は `App` 構造体、キー / マウスの dispatch、cursor 移動、tree 連動、highlight 連携などの中核を担う。session と comment CRUD の詳細実装は同じ `App` の `impl` を `src/app/session.rs` と `src/app/comment.rs` に分けて置く。
+- `src/app/session.rs` は session lifecycle (submit、approve、cancel、auto-resume、reload) と viewed / staging を担う。
+- `src/app/comment.rs` は comment CRUD、コメント入力 (`InputState`) と外部 editor 連携、comment inbox、行アンカーの解決と soft wrap を担う。
 - `src/event.rs` は event metadata、hash、terminal event の Markdown 生成を担う。
 - `src/file_tree.rs` は path の directory 階層、展開状態、可視 node、tree cursor を扱う。
 - `src/runtime.rs` は XDG state、event payload と manifest、agent cursor、waiter、backup を扱う。

@@ -16,12 +16,6 @@
   - untracked file と削除された file の扱いを定める。
   - 現在の uncommitted scope との切り替え方法（キー、既定 scope、コメント表示との整合）を定める。
 
-### app.rs の肥大化
-
-- `src/app.rs` が 3000 行超に膨らみ、input handling / rendering の中間ロジック / comment CRUD / session lifecycle / navigation / tests が同居している。責務単位で分割する。
-  - まず候補: session lifecycle (submit / approve / cancel / auto-resume の App 側処理) と comment CRUD をそれぞれ別 module へ切り出す。
-  - `App` 構造体は 1 個のままで、`impl App` を module 間に分ける方針。フィールドを 3 分割する構造リファクタは今のところ想定しない。
-
 ### 巨大ファイルの syntax highlight 遅延
 
 - 現状の highlight は hunk 直前までファイル本体を prefix parse するため、行数が多い file を開くと bg worker の完走に数秒かかり、色が付くまで plain 表示のままになる。UI は止まらないが、視覚的な待ち時間が発生する。
