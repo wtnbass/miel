@@ -108,14 +108,26 @@ repository key はリポジトリ名と path hash を組み合わせ、同名リ
 
 ```text
 <repository-key>/
-  state.json
-  review.md
-  review.1.md, ...
-  event.md
-  event.ready.json
-  backups/
-    generation-N/
+  event.md                 # wire: 発火中 event 本文 (最新のみ、上書き)
+  event.ready.json         # wire: 発火中 event manifest (body hash 付き)
+  manifest.json            # repo-wide: { "version": 1, "generation": u64 }
+  sessions/
+    <head-hash>-<id>/      # 1 session = 1 directory (id は 16 hex random)
+      state.json           # id, head_hash, started_at, round, next_id, comments, viewed_files
+      round-01/
+        review.md          # 発火した review event の本文 (atomic write)
+        done.md            # agent の完了報告 (atomic write)
+      round-02/…
+      approved.md          # approve event 本文 + audit frontmatter (approved_at, approved_diff_hash, head)
 ```
+
+`event.md` と `event.ready.json` は `miel wait` と TUI の間の wire レイヤで、常に最新 1 event のみを保持する。
+書き込みは `atomic_write` (tmp + rename) と body hash による tear-detection の 2 段で守る。
+`sessions/<head>-<id>/` 配下は履歴レイヤで、TUI が single writer なので atomic write のみで tear-detection は不要とする。
+
+session directory 名は「HEAD hash + id」の連結で、`ls sessions/<HEAD>-*/` 一発で「その HEAD に紐付いた session 群」を絞れる。
+head hash は full 40 文字を使い、unborn HEAD は `unborn` に置き換える。
+id は `sha256(unix_nanos + pid)` の先頭 16 hex を使い、`session-` の prefix は付けない。
 
 エージェントが書き込む cursor、waiter lock、完了報告は system temporary directory の `miel/<repository-key>/` に置く。
 `agent.done` は generation、session ID、round、任意の message を持つ JSON とし、旧形式の generation だけの内容も読み取る。
@@ -123,21 +135,27 @@ repository key はリポジトリ名と path hash を組み合わせ、同名リ
 起動中の TUI は読み取った最新報告をメモリへ保持し、`m` で reload 後も確認できる。
 これにより、sandbox 内のエージェントが XDG state を直接編集せずに済む。
 
-旧 `.miel/` の状態は、最初の TUI 起動時に XDG state へ移行する。
+関連する判断は [ADR 0004](adr/0004-store-runtime-state-outside-the-repository.md) と [ADR 0020](adr/0020-session-primary-review-history-layout.md) を参照する。
 
-関連する判断は [ADR 0004](adr/0004-store-runtime-state-outside-the-repository.md) を参照する。
+## セッションのライフサイクル
 
-## HEAD 変更時の整理
+session は「最初の submit または最初の draft コメント発生から、approve または HEAD 離脱まで」の 1 レビューループを指す。
 
-`state.json` に保存した HEAD と現在の HEAD が異なる場合は、コメント、ラウンド、セッション、承認 hash、active なレビュー履歴を整理する。
-Approve 済みなら backup を作らずに削除する。
-Approve 前なら state とレビュー履歴を generation ごとの backup へ退避し、処理中または待機中のエージェントへ cancelled event を返す。
-generation の単調増加値はリセットしない。
+- 最初の書き込み時点で `sessions/<HEAD>-<id>/state.json` を生成 (materialize)、id を発番する
+- `submit` 時に round を進め、`round-NN/review.md` へ review event 本文を echo する
+- `agent.done` を消費する際、TUI が同じ session/round と判定できれば `round-NN/done.md` を echo する
+- **approve は真の終端**。`approved.md` に event 本文と audit frontmatter を書き、Store は unmaterialized に戻る。以降の submit は新しい session directory を切る
+- **HEAD 変更で cancelled event を発火するが storage は温存する**。session directory はそのまま残るため、同じ HEAD へ戻ってきたときに auto-resume 対象になる
 
-backup の保存数または保存期間を制限する prune は未実装である。
-追跡状況は [Issue](ISSUE.md) を参照する。
+auto-resume は「HEAD が変わったとき」および「起動時」に `sessions/<現HEAD>-*/` を glob し、`approved.md` の付いていない session directory を探す。
+存在すれば current session として復帰させ、コメントも viewed も round も引き継ぐ。
+複数見つかった場合 (invariant 破綻) は諦めて fresh start に倒す。
+「常に auto-resume する」ポリシーによって、1 HEAD あたり未承認 session は最大 1 個に保たれる。
 
-関連する判断は [ADR 0005](adr/0005-clean-up-review-state-when-head-changes.md) を参照する。
+approve 済み session は復帰しない。approve 後に diff が変わったり、agent が続けて別作業をしても既存 session は approved のまま歴史として残り、次の submit は同 HEAD 下に新しい session を作る。
+履歴は自動削除せず、破棄したい場合は `rm -rf ~/.local/state/miel/<repo-key>/sessions/<hash>-<id>/` で人間が削除する。gc / prune の subcommand は用意しない。
+
+このセクションの決定は [ADR 0020](adr/0020-session-primary-review-history-layout.md) が supersede した [ADR 0005](adr/0005-clean-up-review-state-when-head-changes.md) を置き換える。
 
 ## TUI
 

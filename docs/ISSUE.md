@@ -16,16 +16,11 @@
   - untracked file と削除された file の扱いを定める。
   - 現在の uncommitted scope との切り替え方法（キー、既定 scope、コメント表示との整合）を定める。
 
-### 保存データのライフサイクル
+### app.rs の肥大化
 
-- XDG state（既定では `~/.local/state/miel/`）に保存するデータの構造とライフサイクルを具体化する。
-  - `state.json`、review 履歴、event、backup の責務と整合性を定める。
-  - 各データを作成、更新、退避、削除する契機を定める。
-  - format を変更するときの version 管理と migration 方針を定める。
-  - 移動または削除された repository のデータを検出し、整理する方法を定める。
-  - review 履歴と event の保存数または保存期間を定める。
-  - 未承認の HEAD 変更時に作る backup を、保存数または保存期間に基づいて削除する。
-  - system temporary directory に置く agent 用データとの境界と、異常終了後の回復方法を定める。
+- `src/app.rs` が 3000 行超に膨らみ、input handling / rendering の中間ロジック / comment CRUD / session lifecycle / navigation / tests が同居している。責務単位で分割する。
+  - まず候補: session lifecycle (submit / approve / cancel / auto-resume の App 側処理) と comment CRUD をそれぞれ別 module へ切り出す。
+  - `App` 構造体は 1 個のままで、`impl App` を module 間に分ける方針。フィールドを 3 分割する構造リファクタは今のところ想定しない。
 
 ### 巨大ファイルの syntax highlight 遅延
 

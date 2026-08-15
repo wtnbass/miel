@@ -53,7 +53,7 @@ session storage への書き込みは single writer なので atomic write は�
 - ブランチ切替や `git reset` で HEAD が離れても、元の HEAD に戻れば直近の未承認 session がそのまま復帰する。手動 backup 掘り起こしは不要になる。
 - Approve 済み session は不可侵の履歴として残り、意図せず巻き戻ることが無い。「approve → 別プロンプトで作業」の追加変更は次 session として別 directory に積まれる。
 - `sessions/<HEAD>-*/` を glob するだけで active/approved 判定ができるため、performance も layout の複雑さも増えない。
-- `~/.local/state/miel/` の使用領域は放置で増える。この trade-off は「履歴を消さない」を意識した選択であり、削除は将来 `miel session discard` のような明示コマンドを人間が呼んだときのみ。
+- `~/.local/state/miel/` の使用領域は放置で増える。この trade-off は「履歴を消さない」を意識した選択であり、削除したくなったら人間が `rm -rf ~/.local/state/miel/<repo-key>/sessions/<hash>-<id>/` で対応する。miel 自身は gc / prune の subcommand を提供しない (Claude Code などの周辺ツールも session 履歴の自動整理を持たないため、揃えた方が驚きが少ない)。
 - ADR 0005 (HEAD 変更時の backup / cleanup) は本 ADR で supersede する。ADR 0004 (state を XDG state に置く) と ADR 0017 (HEAD 単位 comment ID) は方針として維持する。
 - 未リリースのため旧 flat layout からの migration は実装しない。既存 `.miel/` 配下のデータは開発者の手で捨ててもらう。
 
