@@ -1068,6 +1068,42 @@ mod tests {
     }
 
     #[test]
+    fn draw_after_approve_with_comments_does_not_render_stale_comment_rows() {
+        let (_dir, mut app) = rendering_app(Some("comment to clear"));
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            buffer_lines(&terminal)
+                .iter()
+                .any(|line| line.contains("comment to clear"))
+        );
+
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('A'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('y'),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+
+        assert!(app.store.comments.is_empty());
+        assert!(
+            !app.rows
+                .iter()
+                .any(|row| matches!(row, Row::CommentHeader { .. } | Row::CommentBody { .. }))
+        );
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            buffer_lines(&terminal)
+                .iter()
+                .all(|line| !line.contains("comment to clear"))
+        );
+    }
+
+    #[test]
     fn draw_resize_keeps_selected_row_and_moves_input_cursor_to_visual_end() {
         let (_dir, mut app) = rendering_app(None);
         app.input = Some(InputState {

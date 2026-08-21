@@ -113,7 +113,15 @@ impl App {
             Ok(())
         })();
         match result {
-            Ok(()) => self.status_message = Some("approved current changes".into()),
+            Ok(()) => {
+                // Store::approve はコメントと viewed 状態を空に戻すため、同じ内容を
+                // 参照する描画用の派生状態も次の draw より前に同期する。
+                self.viewed_files = self.store.viewed_files().clone();
+                self.select_anchor = None;
+                self.refresh_rows();
+                self.ensure_comment_inbox_cursor();
+                self.status_message = Some("approved current changes".into());
+            }
             Err(err) => self.status_message = Some(format!("approve failed: {err}")),
         }
     }
