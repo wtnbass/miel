@@ -45,16 +45,19 @@ impl Highlighter {
     }
 
     // Dockerfile や Makefile など拡張子を持たない名前を先に照合し、
-    // 通常のファイルは拡張子で照合する。
+    // 通常のファイルは拡張子で照合する。両方外れたときだけ alias 表を通す。
+    // two-face が将来 native 対応した場合に直接照合が優先されるよう、alias は最後にする。
     fn syntax_for_path(&self, path: &str) -> Option<&SyntaxReference> {
         let path = Path::new(path);
-        path.file_name()
-            .and_then(|name| name.to_str())
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        file_name
             .and_then(|name| self.syntaxes.find_syntax_by_extension(name))
+            .or_else(|| extension.and_then(|ext| self.syntaxes.find_syntax_by_extension(ext)))
             .or_else(|| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .and_then(|extension| self.syntaxes.find_syntax_by_extension(extension))
+                extension
+                    .and_then(alias_extension)
+                    .and_then(|ext| self.syntaxes.find_syntax_by_extension(ext))
             })
     }
 
@@ -166,6 +169,17 @@ impl Highlighter {
             cache.push(Some(ranges_to_styled(&ranges)));
         }
         cache
+    }
+}
+
+// 拡張子 → 代替 syntax の extension key を返す。
+// two-face の SyntaxSet に直接載っていないが、実質的に既存 syntax で読める形式を吸収する。
+// JavaScript を選ぶのは、`//` / `/* */` コメント、trailing comma、単一引用符を許すため
+// JSON 変種 (jsonc / json5 / jsonl / ndjson) との相性が最も良いため。
+fn alias_extension(extension: &str) -> Option<&'static str> {
+    match extension {
+        "jsonc" | "json5" | "jsonl" | "ndjson" => Some("js"),
+        _ => None,
     }
 }
 
@@ -480,6 +494,34 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // JSON 変種は two-face の SyntaxSet に直接無いため JavaScript へ alias する。
+    // 一方 `.json` は Native の JSON syntax を優先する (alias に落ちない) こと。
+    #[test]
+    fn json_variants_alias_to_javascript_and_json_stays_native() {
+        let highlighter = Highlighter::new();
+        for path in [
+            "tsconfig.jsonc",
+            ".vscode/settings.jsonc",
+            "config.json5",
+            "logs/events.jsonl",
+            "data/records.ndjson",
+        ] {
+            assert_eq!(
+                highlighter
+                    .syntax_for_path(path)
+                    .map(|syntax| syntax.name.as_str()),
+                Some("JavaScript"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            highlighter
+                .syntax_for_path("package.json")
+                .map(|syntax| syntax.name.as_str()),
+            Some("JSON"),
+        );
     }
 
     #[test]
