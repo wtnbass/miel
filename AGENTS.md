@@ -11,10 +11,15 @@ miel は、コーディングエージェントと伴走するための diff レ
 
 | 文書 | 記録する内容 |
 | --- | --- |
-| `README.md` | 利用者向けの説明、導入方法、コマンド、キーマップ |
+| `README.md` | 人間の利用者に向けた説明、導入方法、利用者が打つコマンド、キーマップ |
 | `docs/design.md` | 現在の実装が満たす設計と不変条件 |
 | `docs/adr/` | 重要な設計判断、その背景、理由、影響、却下した代替案 |
 | `docs/ISSUE.md` | ADR の種となる実装候補と未解決事項 |
+| `docs/syntax-support.md` | `docs/design.md` を補足する syntax highlight の判定順序と対応表 |
+
+`README.md` は人間だけに向けて書く。
+簡潔さを優先し、内部仕様は書かない。
+agent 向けの CLI (`miel review` / `miel wait` / `miel done`)、event の形式、状態ファイルの配置は `docs/design.md` を正とする。
 
 変更内容に応じて、コードと同じ作業の中で文書を更新する。
 
@@ -36,14 +41,13 @@ miel は、コーディングエージェントと伴走するための diff レ
 
 ## 実装規約
 
-- UI 文言は英語にする。
-- 文書、コミットメッセージ、コードコメントは日本語にする。
+- UI 文言は英語にする。文書、コミットメッセージ、コードコメントは日本語にする。
 - git repository を扱う関数は `Repository` を引数で受け取り、関数内で repository discovery を行わない。
 - テストが並列実行されるため、current working directory に依存しない。
 - review event への対応中は stage と commit を行わない。
 - approved event の後も、人間から明示的に依頼された場合に限って git 操作を行う。
-- コミットは意図の単位に分け、prefix のない日本語メッセージを使う。
 - 既存の未コミット変更は利用者の作業として扱い、依頼と無関係な差分を変更しない。
+- コミットは意図の単位に分け、prefix のない日本語メッセージを使う (git-commit スキルの規約に従う)。
 
 ## 検証
 
@@ -56,18 +60,19 @@ cargo clippy --all-targets
 cargo test
 ```
 
-TUI の end-to-end 確認では、先に `cargo build` を実行する。
-`cargo test` と `cargo clippy` は `target/debug/miel` を更新しない。
+### TUI の end-to-end 確認
+
+TUI の実行には pty が必要なので、CI やエージェントからは `script` を経由する。
 
 ```sh
+cargo build
 (sleep 0.8; printf 'jq') | script -q -c "stty rows 30 cols 100; exec ./target/debug/miel" /dev/null
 ```
 
-TUI の検証では次の条件を守る。
-
-- `script` の pty には `stty rows 30 cols 100` でサイズを与える。
-- ratatui の差分描画によって出力文字列が分割されるため、キャプチャに対する検索条件を厳しくしすぎない。
-- git 操作はキャプチャだけで判断せず、`git status --short` の前後を比較する。
+- **実行前に必ず `cargo build`** する。`cargo test` と `cargo clippy` は `target/debug/miel` を更新しないため、古いバイナリを検証して「動かない」と誤診しやすい (既に 2 回踏んだ)。
+- `script` の pty はサイズ 0x0 で始まる。`stty rows/cols` を与えないと何も描画されない。
+- ratatui は差分描画のため、キャプチャ上では文字列が断片化する。検索条件は緩めに書く。
+- git 操作はキャプチャで判断せず、`git status --short` の前後を比較する。
 - テスト用 repository は scratchpad に作り、この repository の working tree を検証用データで汚さない。
 - `A` が HEAD と index を変更せず、approved event と `approved_diff_hash` だけを更新することを確認する。
 - `z` がファイル本文を折り畳むだけで、コメントと Approve 状態を変更しないことを確認する。
