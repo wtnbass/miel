@@ -1,6 +1,6 @@
 [package]
 name = "miel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Diff review TUI for working with coding agents"
 homepage = "https://github.com/wtnbass/miel"
