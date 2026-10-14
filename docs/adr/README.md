@@ -25,6 +25,7 @@ ADR は、後から見直す価値がある重要な設計判断について、�
 - [ADR 0018: two-face で syntax highlight を拡張する](0018-extend-syntax-highlighting-with-two-face.md)
 - [ADR 0019: comment入力をTUIと外部editorで継続する](0019-edit-comments-in-tui-and-external-editor.md)
 - [ADR 0020: session を primary key として review 履歴を残す](0020-session-primary-review-history-layout.md)
+- [ADR 0021: revision range と pull request をレビュー対象にする](0021-review-revision-ranges-and-pull-requests.md)
 
 ## 状態
 

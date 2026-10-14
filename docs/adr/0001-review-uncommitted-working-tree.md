@@ -5,6 +5,8 @@
 
 index 状態を補助情報として表示する決定は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) が置き換えた。
 未コミットの working tree 全体をレビューする境界は引き続き有効である。
+revision range を指定する閲覧 mode を設けない決定は [ADR 0021](0021-review-revision-ranges-and-pull-requests.md) が置き換えた。
+引数なしで起動したときのレビュー対象は引き続き未コミットの全変更である。
 
 ## 背景
 

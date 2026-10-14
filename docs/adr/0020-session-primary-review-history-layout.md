@@ -3,6 +3,9 @@
 - 状態: Accepted
 - 決定日: 2026-08-15
 
+range を指定したレビューの session を HEAD ではなく指定文字列から作る scope に紐付ける決定は [ADR 0021](0021-review-revision-ranges-and-pull-requests.md) が加えた。
+未コミット差分のレビューでは、session を HEAD に紐付ける決定を維持する。
+
 ## 背景
 
 現行の runtime state はリポジトリごとに最新セッション分だけを平置きし、HEAD 変更時に一括退避する (`backups/generation-N/`)。この構造は以下の要求を満たせない。

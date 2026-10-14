@@ -5,6 +5,8 @@
 
 TUI 内の index 操作は [ADR 0009](0009-remove-index-controls-and-add-file-folding.md) で一度削除し、[ADR 0014](0014-restore-file-staging.md) で file 単位の stage だけを復活させた。
 Approve と git 操作を分離する決定は引き続き有効である。
+range を指定したレビューでエージェントの commit を許可する決定は [ADR 0021](0021-review-revision-ranges-and-pull-requests.md) が加えた。
+未コミット差分のレビューでは、review event への対応中に stage と commit を行わない決定を維持する。
 
 ## 背景
 
