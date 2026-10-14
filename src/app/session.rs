@@ -13,12 +13,13 @@ use crate::util::{atomic_write, now_iso8601_utc};
 use super::{App, Confirm, Pane, Row};
 
 impl App {
-    // 現 HEAD が Store の head_at_load と同じなら何もしない。
+    // 現 scope が Store の scope と同じなら何もしない。
     // 違っていたら現 session を detach (cancelled event を発火して session dir はそのまま残す)、
-    // 新 HEAD に紐付いた session が存在すれば auto-resume する。
+    // 新 scope に紐付いた session が存在すれば auto-resume する。
+    // range 指定の scope は TUI の起動中に変わらないため、HEAD が動いても detach しない。
     pub(super) fn sync_session(&mut self) {
-        let head = git::head_id(&self.repo);
-        if self.store.head_hash() == head.as_deref() && self.store.is_materialized() {
+        let scope = self.target.session_scope(&self.repo);
+        if self.store.scope() == scope.as_deref() && self.store.is_materialized() {
             return;
         }
         // HEAD が (少なくとも Store 視点では) 変わったので detach する
@@ -27,7 +28,7 @@ impl App {
             if let Some(session_id) = session_id {
                 let result = (|| -> anyhow::Result<()> {
                     let generation = self.runtime.next_generation()?;
-                    let body = render_cancelled(generation, &session_id, head.as_deref());
+                    let body = render_cancelled(generation, &session_id, scope.as_deref());
                     let metadata = EventMetadata::new(
                         generation,
                         EventKind::Cancelled,
@@ -49,8 +50,8 @@ impl App {
         } else {
             None
         };
-        // 新 HEAD で auto-resume を試す
-        match Store::load(&self.runtime, head.as_deref()) {
+        // 新 scope で auto-resume を試す
+        match Store::load(&self.runtime, scope.as_deref()) {
             Ok(store) => {
                 self.store = store;
                 if let Some(msg) = detached_message {
@@ -61,10 +62,14 @@ impl App {
         }
     }
 
-    // A: 現在の未コミット差分を Approve し、レビューループを完了する。
+    // A: 現在の差分を Approve し、レビューループを完了する。
     pub(super) fn approve(&mut self) {
         if self.all_files.is_empty() {
-            self.status_message = Some("no uncommitted changes to approve".into());
+            self.status_message = Some(if self.target.label.is_some() {
+                "no changes to approve".into()
+            } else {
+                "no uncommitted changes to approve".into()
+            });
         } else if self.any_unresolved_comments() {
             self.confirm = Some(Confirm::ApproveWithComments);
         } else {
@@ -85,7 +90,7 @@ impl App {
 
     fn do_approve(&mut self) {
         let result = (|| -> anyhow::Result<()> {
-            let diff_hash = git::diff_hash(&self.repo, &self.all_files)?;
+            let diff_hash = git::diff_hash(&self.repo, &self.resolved, &self.all_files)?;
             let generation = self.runtime.next_generation()?;
             // submit を挟まず approve するケース (指摘なしで「良し」) を含むため、
             // session dir が無ければ強制的に materialize する。
@@ -95,11 +100,14 @@ impl App {
                 .session_dir()
                 .expect("session materialized above");
             let session_id = self.store.session_id().map(str::to_string);
-            let head = self.store.head_hash().map(str::to_string);
             let body = render_approved(generation, session_id.as_deref());
             // approved.md は event body の echo + audit 用 frontmatter augment
-            let approved_body =
-                render_approved_marker(&body, head.as_deref(), &diff_hash, now_iso8601_utc());
+            let approved_body = render_approved_marker(
+                &body,
+                &self.approved_audit(),
+                &diff_hash,
+                now_iso8601_utc(),
+            );
             atomic_write(&session_dir.join("approved.md"), approved_body.as_bytes())?;
             let metadata = EventMetadata::new(
                 generation,
@@ -157,12 +165,17 @@ impl App {
             .session_id()
             .expect("begin_round materializes a session")
             .to_string();
-        let head = self.store.head_hash().map(str::to_string);
+        let scope = self.store.scope().map(str::to_string);
+        let target = self.target.label.as_deref().map(|label| review::Target {
+            label,
+            work_tree: self.resolved.head.is_none(),
+        });
         let result = (|| -> anyhow::Result<()> {
-            let body = review::render_review(generation, &session_id, round, &entries);
+            let body =
+                review::render_review(generation, &session_id, round, target.as_ref(), &entries);
             // session dir / round-NN/review.md へ echo。TUI が single writer
             // なので atomic write のみで tear-detection は不要。
-            let round_dir = self.runtime.round_dir(head.as_deref(), &session_id, round);
+            let round_dir = self.runtime.round_dir(scope.as_deref(), &session_id, round);
             std::fs::create_dir_all(&round_dir)?;
             atomic_write(&round_dir.join("review.md"), body.as_bytes())?;
             let metadata = EventMetadata::new(
@@ -214,8 +227,8 @@ impl App {
         if report.session_id.as_deref() != Some(session_id.as_str()) {
             return;
         }
-        let head = self.store.head_hash().map(str::to_string);
-        let round_dir = self.runtime.round_dir(head.as_deref(), &session_id, round);
+        let scope = self.store.scope().map(str::to_string);
+        let round_dir = self.runtime.round_dir(scope.as_deref(), &session_id, round);
         let body = render_done_marker(report, &now_iso8601_utc());
         let result = std::fs::create_dir_all(&round_dir)
             .map_err(anyhow::Error::from)
@@ -286,8 +299,14 @@ impl App {
     }
 
     pub fn reload(&mut self) {
-        match git::collect_diff(&self.repo) {
-            Ok(files) => {
+        // rev は毎回解決し直し、エージェントの commit で動いた HEAD に追従する
+        let collected = git::resolve(&self.repo, &self.target.diff).and_then(|resolved| {
+            let files = git::collect_diff(&self.repo, &resolved)?;
+            Ok((resolved, files))
+        });
+        match collected {
+            Ok((resolved, files)) => {
+                self.resolved = resolved;
                 self.status_message = None;
                 self.fs_changed = false;
                 self.agent_done = false;
@@ -309,7 +328,7 @@ impl App {
             .map(|file| {
                 Ok((
                     file.path.clone(),
-                    git::diff_hash(&self.repo, std::slice::from_ref(file))?,
+                    git::diff_hash(&self.repo, &self.resolved, std::slice::from_ref(file))?,
                 ))
             })
             .collect();
@@ -390,13 +409,14 @@ impl App {
                     Some("viewed state failed: file not found in all changes".into());
                 return;
             };
-            let hash = match git::diff_hash(&self.repo, std::slice::from_ref(all_file)) {
-                Ok(hash) => hash,
-                Err(err) => {
-                    self.status_message = Some(format!("viewed state failed: {err}"));
-                    return;
-                }
-            };
+            let hash =
+                match git::diff_hash(&self.repo, &self.resolved, std::slice::from_ref(all_file)) {
+                    Ok(hash) => hash,
+                    Err(err) => {
+                        self.status_message = Some(format!("viewed state failed: {err}"));
+                        return;
+                    }
+                };
             self.store.set_viewed(path, hash)
         };
         if let Err(err) = result {
@@ -427,6 +447,14 @@ impl App {
             return;
         };
         let path = diff.path.clone();
+        if diff.stage == StageState::Committed {
+            self.status_message = Some(if self.resolved.head.is_some() {
+                "staging is unavailable when reviewing commits".into()
+            } else {
+                format!("{path} has no uncommitted changes")
+            });
+            return;
+        }
         let was_staged = diff.stage == StageState::Staged;
         let result = if was_staged {
             git::unstage_file(&self.repo, diff)
@@ -457,7 +485,7 @@ impl App {
             .map(|file| {
                 Ok((
                     file.path.clone(),
-                    git::diff_hash(&self.repo, std::slice::from_ref(file))?,
+                    git::diff_hash(&self.repo, &self.resolved, std::slice::from_ref(file))?,
                 ))
             })
             .collect();
@@ -488,14 +516,38 @@ impl App {
             .get(file)
             .is_some_and(|file| self.viewed_files.contains_key(&file.path))
     }
+
+    // approved.md に残す比較の両端。未コミット差分では session の HEAD だけを記録する。
+    fn approved_audit(&self) -> Vec<(&'static str, String)> {
+        let Some(label) = &self.target.label else {
+            return self
+                .store
+                .scope()
+                .map(|head| vec![("head", head.to_string())])
+                .unwrap_or_default();
+        };
+        let mut audit = vec![("target", label.clone())];
+        if let Some(base) = self.resolved.base {
+            audit.push(("base", base.to_string()));
+        }
+        // new 側が working tree なら、その時点の HEAD を記録する
+        let head = match self.resolved.head {
+            Some(head) => Some(head.to_string()),
+            None => git::head_id(&self.repo),
+        };
+        if let Some(head) = head {
+            audit.push(("head", head));
+        }
+        audit
+    }
 }
 
 // approve event 本文の echo に、audit 用の frontmatter を augment する。
 // event 側の本文 (---miel-event: approved... ここが本体--- 見出し + 本文) の
-// 先頭 frontmatter を差し替えて head_hash / approved_at / approved_diff_hash を刻む。
+// 先頭 frontmatter を差し替えて比較対象 / approved_at / approved_diff_hash を刻む。
 fn render_approved_marker(
     approved_body: &str,
-    head: Option<&str>,
+    audit: &[(&str, String)],
     approved_diff_hash: &str,
     approved_at: String,
 ) -> String {
@@ -508,8 +560,8 @@ fn render_approved_marker(
     {
         out.push_str(frontmatter);
         out.push('\n');
-        if let Some(head) = head {
-            out.push_str(&format!("head: {head}\n"));
+        for (key, value) in audit {
+            out.push_str(&format!("{key}: {value}\n"));
         }
         out.push_str(&format!("approved_at: {approved_at}\n"));
         out.push_str(&format!("approved_diff_hash: {approved_diff_hash}\n"));

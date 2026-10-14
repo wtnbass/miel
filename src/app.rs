@@ -10,10 +10,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::comment_inbox::CommentInbox;
 use crate::file_tree::FileTree;
-use crate::git::FileDiff;
+use crate::git::{self, FileDiff, Resolved};
 use crate::highlight::{FileHighlight, HighlightService};
 use crate::runtime::{CompletionReport, Runtime};
 use crate::state::Store;
+use crate::target::ReviewTarget;
 
 mod comment;
 mod session;
@@ -116,6 +117,9 @@ pub struct App {
     repo: Repository,
     workdir: PathBuf,
     runtime: Runtime,
+    pub target: ReviewTarget,
+    // 最後に reload したときの比較の両端。reload のたびに target から解決し直す
+    resolved: Resolved,
     pub store: Store,
     pub should_quit: bool,
     pub show_help: bool,
@@ -164,14 +168,18 @@ impl App {
         kitty_protocol: bool,
         repo: Repository,
         runtime: Runtime,
+        target: ReviewTarget,
         files: Vec<FileDiff>,
         store: Store,
     ) -> Self {
         let workdir = repo.workdir().map(PathBuf::from).unwrap_or_default();
+        let resolved = git::resolve(&repo, &target.diff).unwrap_or_default();
         let mut app = Self {
             repo,
             workdir,
             runtime,
+            target,
+            resolved,
             store,
             should_quit: false,
             show_help: false,
@@ -687,10 +695,17 @@ impl App {
                 return false;
             };
             let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
-            if matches!(first, Some(".git") | Some(".miel")) {
-                return false;
+            match first {
+                // commit や checkout は ref だけを動かし、比較の端を変える
+                Some(".git") => {
+                    let rest = rel.strip_prefix(".git").unwrap_or(rel);
+                    rest == Path::new("HEAD")
+                        || rest == Path::new("packed-refs")
+                        || rest.starts_with("refs")
+                }
+                Some(".miel") => false,
+                _ => !self.repo.is_path_ignored(rel).unwrap_or(false),
             }
-            !self.repo.is_path_ignored(rel).unwrap_or(false)
         });
         if relevant {
             self.fs_changed = true;
@@ -708,19 +723,19 @@ impl App {
         };
         let path = diff.path.clone();
         let old_path = diff.old_path.clone().unwrap_or_else(|| diff.path.clone());
-        // old side は HEAD blob、new side は workdir。追加/削除で片方欠けるのは想定内。
+        // old side は base の blob、new side は workdir か head の blob。追加/削除で片方欠けるのは想定内。
         let old_content = if matches!(
             diff.status,
-            crate::git::FileStatus::Added | crate::git::FileStatus::Untracked
+            git::FileStatus::Added | git::FileStatus::Untracked
         ) {
             None
         } else {
-            crate::git::head_blob_content(&self.repo, &old_path)
+            git::old_side_content(&self.repo, &self.resolved, &old_path)
         };
-        let new_content = if matches!(diff.status, crate::git::FileStatus::Deleted) {
+        let new_content = if matches!(diff.status, git::FileStatus::Deleted) {
             None
         } else {
-            crate::git::workdir_content(&self.repo, &diff.path)
+            git::new_side_content(&self.repo, &self.resolved, &diff.path)
         };
         let diff = diff.clone();
         self.highlight_service
@@ -914,21 +929,33 @@ mod tests {
         }
     }
 
+    fn uncommitted(repo: &Repository) -> Vec<FileDiff> {
+        let resolved = git::resolve(repo, &git::DiffTarget::Uncommitted).unwrap();
+        git::collect_diff(repo, &resolved).unwrap()
+    }
+
     fn app_with(files: Vec<FileDiff>) -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
         let runtime = Runtime::for_workdir(dir.path(), &dir.path().join("state-home")).unwrap();
         let store = Store::load(&runtime, None).unwrap();
-        let app = App::new(false, repo, runtime, files, store);
+        let app = App::new(
+            false,
+            repo,
+            runtime,
+            ReviewTarget::uncommitted(),
+            files,
+            store,
+        );
         (dir, app)
     }
 
     // 現アクティブ session の round-NN/review.md path を組み立てるテスト用ヘルパ。
     fn round_review_path(app: &App, round: u32) -> PathBuf {
         let session_id = app.store.session_id().expect("session materialized");
-        let head = app.store.head_hash();
+        let scope = app.store.scope();
         app.runtime
-            .round_dir(head, session_id, round)
+            .round_dir(scope, session_id, round)
             .join("review.md")
     }
 
@@ -958,10 +985,17 @@ mod tests {
         std::fs::write(dir.path().join("a"), "one\n").unwrap();
         commit_file(&repo, "a", "initial");
         std::fs::write(dir.path().join("a"), "two\n").unwrap();
-        let files = git::collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
         let store = Store::load(&runtime, None).unwrap();
-        let app = App::new(false, repo, runtime, files, store);
+        let app = App::new(
+            false,
+            repo,
+            runtime,
+            ReviewTarget::uncommitted(),
+            files,
+            store,
+        );
         (dir, state, app)
     }
 
@@ -975,10 +1009,17 @@ mod tests {
         std::fs::write(dir.path().join("b"), "one\n").unwrap();
         commit_file(&repo, "b", "add b");
         std::fs::write(dir.path().join("a"), "two\n").unwrap();
-        let files = git::collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
         let store = Store::load(&runtime, None).unwrap();
-        let app = App::new(false, repo, runtime, files, store);
+        let app = App::new(
+            false,
+            repo,
+            runtime,
+            ReviewTarget::uncommitted(),
+            files,
+            store,
+        );
         (dir, state, app)
     }
 
@@ -1229,10 +1270,17 @@ mod tests {
         drop(app);
 
         let repo = Repository::open(dir.path()).unwrap();
-        let files = git::collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
         let store = Store::load(&runtime, None).unwrap();
-        let app = App::new(false, repo, runtime, files, store);
+        let app = App::new(
+            false,
+            repo,
+            runtime,
+            ReviewTarget::uncommitted(),
+            files,
+            store,
+        );
 
         assert!(app.is_file_viewed(0));
         assert_eq!(app.rows.len(), 1);
@@ -1958,6 +2006,108 @@ mod tests {
         let (event, body) = app.runtime.read_event().unwrap();
         assert_eq!(event.kind, EventKind::Cancelled);
         assert!(body.contains("これは Approve ではない"));
+    }
+
+    // 初回 commit を base にし、その先の commit と未コミット変更を range でレビューする
+    fn range_app() -> (tempfile::TempDir, tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("a"), "one\n").unwrap();
+        commit_file(&repo, "a", "initial");
+        let base = git::head_id(&repo).unwrap();
+        std::fs::write(dir.path().join("a"), "two\n").unwrap();
+        commit_file(&repo, "a", "agent commit");
+        let target = ReviewTarget::parse(&base).unwrap();
+        let files = git::collect_diff(&repo, &git::resolve(&repo, &target.diff).unwrap()).unwrap();
+        let runtime = Runtime::for_workdir(dir.path(), state.path()).unwrap();
+        let store = Store::load(&runtime, target.session_scope(&repo).as_deref()).unwrap();
+        let app = App::new(false, repo, runtime, target, files, store);
+        (dir, state, app)
+    }
+
+    #[test]
+    fn range_review_keeps_session_across_agent_commits() {
+        let (dir, _state, mut app) = range_app();
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].stage, StageState::Committed);
+        app.store
+            .add("a".into(), Anchor::File, "review this".into())
+            .unwrap();
+        let session_dir = app.store.session_dir().unwrap();
+        assert!(
+            session_dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("range-")
+        );
+        app.submit();
+        let (_, body) = app.runtime.read_event().unwrap();
+        assert!(body.contains("You may commit while addressing this review"));
+
+        std::fs::write(dir.path().join("a"), "three\n").unwrap();
+        commit_file(&app.repo, "a", "agent fix");
+        app.reload();
+
+        // HEAD が動いても cancel せず、同じ session に新しい commit が反映される
+        assert_eq!(app.runtime.read_event().unwrap().0.kind, EventKind::Review);
+        assert_eq!(app.store.session_dir(), Some(session_dir));
+        assert_eq!(app.store.comments.len(), 1);
+        assert!(
+            app.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.origin == '+' && line.content == "three")
+        );
+    }
+
+    #[test]
+    fn range_approve_records_target_and_both_ends() {
+        let (_dir, _state, mut app) = range_app();
+        app.approve();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("approved current changes")
+        );
+        let session = std::fs::read_dir(app.runtime.sessions_dir())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let approved = std::fs::read_to_string(session.join("approved.md")).unwrap();
+        let label = app.target.label.clone().unwrap();
+        assert!(approved.contains(&format!("target: {label}\n")));
+        assert!(approved.contains(&format!("base: {label}\n")));
+        let head = git::head_id(&app.repo).unwrap();
+        assert!(approved.contains(&format!("head: {head}\n")));
+    }
+
+    #[test]
+    fn stage_toggle_skips_files_without_uncommitted_changes() {
+        let (_dir, _state, mut app) = range_app();
+        let index_len = app.repo.index().unwrap().len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("a has no uncommitted changes")
+        );
+        assert_eq!(app.repo.index().unwrap().len(), index_len);
+    }
+
+    #[test]
+    fn ref_updates_under_git_dir_count_as_changes() {
+        let (_dir, _state, mut app) = range_app();
+        let git_dir = app.workdir().join(".git");
+        app.handle_fs_change(&[git_dir.join("index"), git_dir.join("logs/HEAD")]);
+        assert!(!app.fs_changed);
+        app.handle_fs_change(&[git_dir.join("refs/heads/main")]);
+        assert!(app.fs_changed);
+        app.fs_changed = false;
+        app.handle_fs_change(&[git_dir.join("HEAD")]);
+        assert!(app.fs_changed);
     }
 
     #[test]

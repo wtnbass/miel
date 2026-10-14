@@ -121,14 +121,15 @@ impl Runtime {
     pub fn sessions_dir(&self) -> PathBuf {
         self.dir.join("sessions")
     }
-    // HEAD が None (unborn) の場合は "unborn" を head 部として扱い、フォルダ名が
-    // 常に "<head-or-unborn>-<id>" 形式に揃うようにする。
-    pub fn session_dir(&self, head_hash: Option<&str>, id: &str) -> PathBuf {
-        let head_part = head_hash.unwrap_or("unborn");
-        self.sessions_dir().join(format!("{head_part}-{id}"))
+    // scope は未コミット差分なら HEAD hash、range 指定なら `range-<hash>` である。
+    // unborn HEAD の None は "unborn" として扱い、フォルダ名が常に
+    // "<scope-or-unborn>-<id>" 形式に揃うようにする。
+    pub fn session_dir(&self, scope: Option<&str>, id: &str) -> PathBuf {
+        let scope_part = scope.unwrap_or("unborn");
+        self.sessions_dir().join(format!("{scope_part}-{id}"))
     }
-    pub fn round_dir(&self, head_hash: Option<&str>, id: &str, round: u32) -> PathBuf {
-        self.session_dir(head_hash, id)
+    pub fn round_dir(&self, scope: Option<&str>, id: &str, round: u32) -> PathBuf {
+        self.session_dir(scope, id)
             .join(format!("round-{round:02}"))
     }
     pub fn event_path(&self) -> PathBuf {
@@ -177,13 +178,13 @@ impl Runtime {
         Ok(manifest.generation)
     }
 
-    // 現 HEAD に紐付いた未承認 session を探す。
-    // invariant: 1 HEAD あたり approved.md 無しの session は最大 1 個。
+    // 現 scope に紐付いた未承認 session を探す。
+    // invariant: 1 scope あたり approved.md 無しの session は最大 1 個。
     // 破綻していた場合 (複数見つかった場合) は None を返し、呼び出し側で
     // fresh start に倒す。
-    pub fn find_active_session(&self, head_hash: Option<&str>) -> Result<Option<PathBuf>> {
-        let head_part = head_hash.unwrap_or("unborn");
-        let prefix = format!("{head_part}-");
+    pub fn find_active_session(&self, scope: Option<&str>) -> Result<Option<PathBuf>> {
+        let scope_part = scope.unwrap_or("unborn");
+        let prefix = format!("{scope_part}-");
         let entries = match fs::read_dir(self.sessions_dir()) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

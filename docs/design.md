@@ -5,14 +5,38 @@
 
 ## 目的と範囲
 
-miel は、コーディングエージェントが作った未コミットの変更を人間が確認するための diff レビュー TUI である。
+miel は、コーディングエージェントが作った変更を人間が確認するための diff レビュー TUI である。
 人間は差分へコメントを付け、Markdown event としてエージェントへ渡し、修正を確認してから現在の差分を明示的に Approve する。
 
-レビュー対象は、HEAD と working tree の差分に untracked ファイルを加えた未コミットの全変更である。
-コミット済みの範囲を指定してレビューする機能は持たない。
 同じリポジトリで同時に扱うエージェントは一つとする。
 
-関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
+関連する判断は [ADR 0001](adr/0001-review-uncommitted-working-tree.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md)、[ADR 0021](adr/0021-review-revision-ranges-and-pull-requests.md) を参照する。
+
+## レビュー対象
+
+レビュー対象は起動時の引数で決まり、TUI の起動中は変わらない。
+
+| 引数 | old 側 | new 側 |
+| --- | --- | --- |
+| なし | HEAD | working tree (untracked を含む) |
+| `<rev>` | `<rev>` と HEAD の merge-base | working tree (untracked を含む) |
+| `<a>..<b>` | `<a>` | `<b>` の tree |
+| `<a>...<b>` | `<a>` と `<b>` の merge-base | `<b>` の tree |
+| `--pr <NUMBER>` | PR の base と head の merge-base | PR head を checkout 中なら working tree、それ以外は PR head の tree |
+
+引数なしの場合を未コミット差分、それ以外を range 指定と呼ぶ。
+range の片側を省略した場合は HEAD とする。
+位置引数と `--pr` は同時に指定できない。
+subcommand 名 (`review`、`wait`、`done`、`skill`) は位置引数より優先する。
+
+rev は起動時と reload のたびに解決し直す。
+したがって HEAD を含む指定は、エージェントの commit で HEAD が進むと新しい commit を差分に含める。
+解決できない rev は起動時にエラーとする。
+
+`--pr` は `gh pr view <NUMBER> --json baseRefOid,headRefOid` で base と head の commit を起動時に一度だけ取得する。
+HEAD が PR head と同じか、その子孫であれば、PR head を checkout 中とみなす。
+base または head の commit がローカルにない場合は、`git fetch` または `gh pr checkout <NUMBER>` を案内してエラーとする。
+miel は fetch しない。
 
 ## git 操作と Approve
 
@@ -20,28 +44,40 @@ TUI は file status の色で git index の状態を表示する。
 `a` はカーソルが属する file の stage 状態を切り替える。
 unstaged と partially staged の file は working tree 全体を stage し、fully staged の file は file 全体を unstage する。
 hunk 単位の部分 stage と commit は行わない。
-レビュー対象は index の状態にかかわらず、HEAD と working tree の全差分とする。
+レビュー対象は index の状態にかかわらず、old 側と new 側の全差分とする。
 
-`A` は現在の未コミット差分を Approve する。
+index の状態は new 側が working tree のときだけ表示する。
+range 指定で HEAD と working tree の間に変更がない file は committed として扱い、`a` で stage しない。
+new 側が commit の場合は、すべての file を committed として扱い、`a` を無効にする。
+
+`A` は現在の差分を Approve する。
 Approve は HEAD と index を変更せず、現在の正規化済み差分の SHA-256 hash を `approved_diff_hash` として保存する。
+hash は差分の行に加えて new 側の file の実バイト列を含める。
+new 側が working tree なら working tree の file、commit ならその tree の blob を使う。
 差分の内容が変わると承認は失効するが、index の状態だけが変わっても失効しない。
 
-エージェントは review event への対応中に stage と commit を行わない。
+未コミット差分のレビューでは、エージェントは review event への対応中に stage と commit を行わない。
+range 指定のレビューでは、エージェントは review event への対応中に commit してよい。
 Approve 後に人間から明示的な依頼があった場合は、エージェントが git 操作を実行してよい。
 
-関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md) を参照する。
+関連する判断は [ADR 0002](adr/0002-separate-approval-from-git-operations.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md)、[ADR 0021](adr/0021-review-revision-ranges-and-pull-requests.md) を参照する。
 
 ## レビューのライフサイクル
 
-セッションは、単一のエージェントと同じ未コミット差分をレビューする一連のループである。
-最初の submit で開始し、Approve または未承認のまま HEAD が変わった時点で終了する。
+セッションは、単一のエージェントと同じレビュー対象を確認する一連のループである。
+最初の submit で開始し、Approve または未承認のまま scope が変わった時点で終了する。
 コメントがなく submit しない場合は、セッションを作成しない。
 
-ラウンドは、同じ HEAD のもとで submit するたびに増える通し番号である。
-Approve ではリセットせず、HEAD が変わったときにリセットする。
+scope はセッションを紐付ける識別子である。
+未コミット差分では HEAD の commit hash、range 指定では指定文字列の SHA-256 hash の先頭 16 hex に `range-` を付けた値とする。
+PR の指定文字列は `pr:<NUMBER>`、それ以外は `rev:<位置引数>` として hash する。
+range 指定の scope は TUI の起動中に変わらないため、HEAD が動いてもセッションは終了しない。
+
+ラウンドは、同じ scope のもとで submit するたびに増える通し番号である。
+Approve ではリセットせず、scope が変わったときにリセットする。
 
 Approve 後もコメント、ラウンド、レビュー履歴を残す。
-同じ HEAD で差分が変わった場合は承認だけを失効し、次の submit で新しいセッションを開始する。
+同じ scope で差分が変わった場合は承認だけを失効し、次の submit で新しいセッションを開始する。
 
 TUI は submit 後も終了しない。
 ファイル変更を検知したときは通知だけを表示し、人間が `r` でリロードする。
@@ -68,8 +104,8 @@ resolved は折りたたんで表示し、次の submit で active state から�
 入力欄全体が画面高へ収まらない場合は末尾側を表示し、IME の preedit 位置を画面内に残す。
 
 各 review event には、open と outdated の全コメントを含める。
-各コメントには同じ HEAD の review lifecycle 内で単調増加し、削除後も再利用しない安定した ID を割り当てる。
-HEAD 変更時の cleanup ではコメントを削除して次の ID を `1` へ戻す。
+各コメントには同じ scope の review lifecycle 内で単調増加し、削除後も再利用しない安定した ID を割り当てる。
+scope 変更時の cleanup ではコメントを削除して次の ID を `1` へ戻す。
 review 履歴上のコメントは session ID と comment ID の組で識別し、現在の state と TUI 内では comment ID だけで識別する。
 review event のコメント見出しには `{#comment-N}` として ID を含め、エージェントの完了報告から指摘を参照できるようにする。
 以前のラウンドから残るコメントには、持ち越し元のラウンドを記載する。
@@ -82,6 +118,10 @@ TUI は `review`、`approved`、`cancelled` の Markdown event を発行する�
 `miel wait` は未完了の event を stdout へ返し、event がなければ次の event まで待機する。
 待機中は XDG state の repository directory を filesystem notification で監視し、通知が使えない場合と取りこぼし対策に限って一秒間隔で確認する。
 `miel review` は skill を使わないエージェントや人間の確認用に最新の review を表示する。
+
+range 指定の review event は frontmatter に `target: <指定文字列>` を持ち、本文の冒頭に比較対象を記載する。
+review event の末尾には commit の扱いを記載する。
+未コミット差分では stage と commit をしないこと、new 側が working tree の range 指定では commit してよいこと、new 側が commit の range 指定では修正を commit しないと差分に現れないことを伝える。
 
 review event を受け取ったエージェントは、修正と検証を終えてから `miel done --message "<対応内容と検証結果>" --wait` を実行する。
 `miel done` は active review の完了を記録し、`--message` があれば generation、session ID、round とともに完了報告へ保存する。
@@ -113,20 +153,25 @@ repository key はリポジトリ名と path hash を組み合わせ、同名リ
   manifest.json            # repo-wide: { "version": 1, "generation": u64 }
   sessions/
     <head-hash>-<id>/      # 1 session = 1 directory (id は 16 hex random)
-      state.json           # id, head_hash, started_at, round, next_id, comments, viewed_files
+      state.json           # id, scope, started_at, round, next_id, comments, viewed_files
       round-01/
         review.md          # 発火した review event の本文 (atomic write)
         done.md            # agent の完了報告 (atomic write)
       round-02/…
-      approved.md          # approve event 本文 + audit frontmatter (approved_at, approved_diff_hash, head)
+      approved.md          # approve event 本文 + audit frontmatter (approved_at, approved_diff_hash, head、range 指定では target と base も)
 ```
 
 `event.md` と `event.ready.json` は `miel wait` と TUI の間の wire レイヤで、常に最新 1 event のみを保持する。
 書き込みは `atomic_write` (tmp + rename) と body hash による tear-detection の 2 段で守る。
 `sessions/<head>-<id>/` 配下は履歴レイヤで、TUI が single writer なので atomic write のみで tear-detection は不要とする。
 
-session directory 名は「HEAD hash + id」の連結で、`ls sessions/<HEAD>-*/` 一発で「その HEAD に紐付いた session 群」を絞れる。
+`<head-hash>` は session の scope である。
+未コミット差分では HEAD hash、range 指定では `range-<16 hex>` が入る。
+session directory 名は「scope + id」の連結で、`ls sessions/<scope>-*/` 一発で「その scope に紐付いた session 群」を絞れる。
 head hash は full 40 文字を使い、unborn HEAD は `unborn` に置き換える。
+`state.json` の `scope` は旧形式の `head_hash` も読み取る。
+approved.md の `head` は、未コミット差分では session の HEAD、range 指定では new 側の commit を記録する。
+new 側が working tree の range 指定では、Approve 時点の HEAD を記録する。
 id は `sha256(unix_nanos + pid)` の先頭 16 hex を使い、`session-` の prefix は付けない。
 
 エージェントが書き込む cursor、waiter lock、完了報告は system temporary directory の `miel/<repository-key>/` に置く。
@@ -139,18 +184,21 @@ id は `sha256(unix_nanos + pid)` の先頭 16 hex を使い、`session-` の pr
 
 ## セッションのライフサイクル
 
-session は「最初の submit または最初の draft コメント発生から、approve または HEAD 離脱まで」の 1 レビューループを指す。
+session は「最初の submit または最初の draft コメント発生から、approve または scope 離脱まで」の 1 レビューループを指す。
+range 指定では scope が変わらないため、session は approve まで続く。
+以下の HEAD 変更に関する記述は未コミット差分に適用する。
 
-- 最初の書き込み時点で `sessions/<HEAD>-<id>/state.json` を生成 (materialize)、id を発番する
+- 最初の書き込み時点で `sessions/<scope>-<id>/state.json` を生成 (materialize)、id を発番する
 - `submit` 時に round を進め、`round-NN/review.md` へ review event 本文を echo する
 - `agent.done` を消費する際、TUI が同じ session/round と判定できれば `round-NN/done.md` を echo する
 - **approve は真の終端**。`approved.md` に event 本文と audit frontmatter を書き、Store は unmaterialized に戻る。以降の submit は新しい session directory を切る
 - **HEAD 変更で cancelled event を発火するが storage は温存する**。session directory はそのまま残るため、同じ HEAD へ戻ってきたときに auto-resume 対象になる
 
-auto-resume は「HEAD が変わったとき」および「起動時」に `sessions/<現HEAD>-*/` を glob し、`approved.md` の付いていない session directory を探す。
+auto-resume は「HEAD が変わったとき」および「起動時」に `sessions/<現在の scope>-*/` を glob し、`approved.md` の付いていない session directory を探す。
+range 指定では、同じ指定文字列で起動し直したときに未承認の session へ復帰する。
 存在すれば current session として復帰させ、コメントも viewed も round も引き継ぐ。
 複数見つかった場合 (invariant 破綻) は諦めて fresh start に倒す。
-「常に auto-resume する」ポリシーによって、1 HEAD あたり未承認 session は最大 1 個に保たれる。
+「常に auto-resume する」ポリシーによって、1 scope あたり未承認 session は最大 1 個に保たれる。
 
 approve 済み session は復帰しない。approve 後に diff が変わったり、agent が続けて別作業をしても既存 session は approved のまま歴史として残り、次の submit は同 HEAD 下に新しい session を作る。
 履歴は自動削除せず、破棄したい場合は `rm -rf ~/.local/state/miel/<repo-key>/sessions/<hash>-<id>/` で人間が削除する。gc / prune の subcommand は用意しない。
@@ -164,7 +212,7 @@ diff は unified 形式で表示し、syntax highlight と行内差分を強調�
 syntax highlight は syntect の既定Syntaxとtwo-faceの追加Syntaxを使用し、拡張子に加えて`Dockerfile`や`Makefile`などのファイル名全体でもSyntaxを選択する。
 正規表現engineはpure Rustのfancy-regexを維持し、この構成で利用できない一部の追加Syntaxは対象外とする。
 判定順序と対応言語一覧、および `.jsonc` / `.json5` などの alias は [syntax-support.md](syntax-support.md) を参照する。
-hunk 単位ではなくファイル本体を hunk 直前まで parse することで parser state を継承し、block comment や template literal の途中で始まる hunk でも正しく色付ける。old 側は HEAD の blob、new 側は working tree のファイルを line number で lookup する。両側が揃わない hunk (追加/削除、file 読み取り失敗) は per-hunk 独立の isolated stream にフォールバックし、少なくとも `-`/`+` 行の syntax state 相互汚染を起こさないようにする。
+hunk 単位ではなくファイル本体を hunk 直前まで parse することで parser state を継承し、block comment や template literal の途中で始まる hunk でも正しく色付ける。old 側は old 側 commit の blob、new 側は working tree のファイルまたは new 側 commit の blob を line number で lookup する。両側が揃わない hunk (追加/削除、file 読み取り失敗) は per-hunk 独立の isolated stream にフォールバックし、少なくとも `-`/`+` 行の syntax state 相互汚染を起こさないようにする。
 改行の検出には CRLF / CR / LF を等価に扱う正規表現 (`\r\n|\r|\n`) を使い、diff line の末尾に生の改行文字が残らないようにする。
 highlight は専用の background thread で実行し、`ensure_highlight` はリクエストの投函だけを行う。UI は結果が届くまで plain diff で描画し、`poll_highlights` が届いたぶんを `highlights` に流し込んだ次の tick から色付き表示に切り替わる。reload 時は generation counter を上げ、飛び古い結果を破棄する。
 UI 文言は英語とし、キーバインドは vim 風の固定とする。
@@ -175,7 +223,7 @@ UI 文言は英語とし、キーバインドは vim 風の固定とする。
 `auto` の場合は `terminal-colorsaurus` 経由で OSC 11 と `COLORFGBG` を試し、応答しない端末では Dark に fall back する (誤検出時のコントラスト崩壊が Dark 側の方が小さいため)。
 palette は `OnceLock` に格納し、`theme::accent()` などの薄い関数越しに参照する。syntax theme も同じ mode で GitHub Dark / GitHub Light を出し分ける。
 
-diff は常に HEAD と working tree の全差分および untracked file を表示する。
+diff は常にレビュー対象の全差分を表示し、new 側が working tree なら untracked file も含める。
 
 コメント入力はUTF-8のchar境界を保つbyte offsetでcursorを管理し、途中への挿入、削除、左右移動、論理行の上下および先頭・末尾移動を行う。
 入力中の`Alt+e`は現在の本文をsystem temporary directoryのMarkdown fileへ書き、`$VISUAL`または`$EDITOR`で編集する。
@@ -197,7 +245,7 @@ diff pane の file も同じ順序で表示する。
 
 tree の file node は status、viewed、未解決 comment 数を表示し、現在 diff で選択している file を太字にする。
 status の文字は `A`、`M`、`D`、`R` で変更種別を示し、untracked file は `?` で表示する。
-status の色は赤を unstaged、黄を partially staged、緑を staged に対応させる。
+status の色は赤を unstaged、黄を partially staged、緑を staged、accent 色を committed に対応させる。
 補足 suffix は付けない。
 directory node は配下の状態を集約しない。
 tree cursor の移動は diff の位置を変えず、file node で `Enter` または `l` を押すと file header へ移動して diff に focus する。
@@ -230,9 +278,10 @@ diff に存在しないコメントは inbox 内で編集、resolve、削除で�
 working tree の変更検知と agent の作業完了は、reload が成功するまで表示する。
 agent の作業完了通知では `m` から generation、session、round、対応内容と検証結果をモーダル表示する。
 filesystem watcher の access event は非破壊の読み取りを表すため、working tree の変更として扱わない。
+`.git` 配下は `HEAD`、`packed-refs`、`refs/` の変更だけを変更として扱い、commit や checkout による比較の端の移動を通知する。
 コメント入力、範囲選択、Approve の確認は、対応するモードの間だけ案内を表示する。
 表示優先順位は、確認、外部通知、操作結果、モードの案内、通常時のヒントとする。
-右側にはファイル位置と Approve 状態を表示する。
+右側には range 指定の指定文字列、ファイル位置、Approve 状態を表示する。
 メッセージを時間で自動消去しない。
 
 関連する判断は [ADR 0010](adr/0010-clear-status-messages-on-next-input.md)、[ADR 0012](adr/0012-persist-viewed-files-by-diff-hash.md)、[ADR 0013](adr/0013-navigate-diff-with-file-tree-sidebar.md)、[ADR 0015](adr/0015-use-stage-toggle-without-diff-modes.md)、[ADR 0017](adr/0017-add-comment-inbox-and-head-scoped-comment-ids.md) を参照する。
@@ -274,4 +323,5 @@ Nix flake は package、app、overlay、development shell を提供する。
 - `src/review.rs` は review event の Markdown 生成と履歴の rotation を担う。
 - `src/skill.rs` は Claude Code と Codex 用の project skill を生成する。
 - `src/ui.rs` は ratatui による描画を担う。
-- `src/git.rs` は git2 による diff 収集と diff hash を担う。
+- `src/git.rs` はレビュー対象の解決、git2 による diff 収集と diff hash を担う。
+- `src/target.rs` は CLI のレビュー対象の解釈、`gh` による PR の解決、session scope の生成を担う。

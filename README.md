@@ -50,6 +50,19 @@ Then commit yourself, or ask the agent to.
 
 Approval sticks to the diff you approved: staging the same content keeps it, editing the content clears it.
 
+### Review a branch or a pull request
+
+If your agent commits as it goes, review against a base instead. The agent may then commit, and new commits show up on reload.
+
+```sh
+miel main                # everything since the branch left main, uncommitted changes included
+miel main...feature      # commits on feature since it left main
+miel v1.0..v1.1          # two commits, compared directly
+miel --pr 123            # a GitHub pull request (needs gh)
+```
+
+`--pr` needs the pull request's commits locally (`gh pr checkout 123` fetches them). While it is checked out, uncommitted changes are included too.
+
 ## Keymap
 
 Press `?` in the TUI for the full list.

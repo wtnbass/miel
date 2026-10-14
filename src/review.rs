@@ -14,11 +14,38 @@ pub struct Entry {
     pub outdated: bool,
 }
 
-pub fn render_review(generation: u64, session_id: &str, round: u32, entries: &[Entry]) -> String {
+// 未コミット差分以外をレビューしているときの比較対象。
+pub struct Target<'a> {
+    // CLI で指定した rev、range、または `#<PR 番号>`
+    pub label: &'a str,
+    // new 側が working tree なら true、commit なら false
+    pub work_tree: bool,
+}
+
+pub fn render_review(
+    generation: u64,
+    session_id: &str,
+    round: u32,
+    target: Option<&Target>,
+    entries: &[Entry],
+) -> String {
     let has_previous = round > 1;
-    let mut out = format!(
-        "---\nmiel-event: review\nsession: {session_id}\ngeneration: {generation}\nround: {round}\n---\n\n# Review (round {round})\n"
-    );
+    let mut out =
+        format!("---\nmiel-event: review\nsession: {session_id}\ngeneration: {generation}\n");
+    if let Some(target) = target {
+        out.push_str(&format!("target: {}\n", target.label));
+    }
+    out.push_str(&format!(
+        "round: {round}\n---\n\n# Review (round {round})\n"
+    ));
+    if let Some(target) = target {
+        let scope = if target.work_tree {
+            "commits since the merge base and uncommitted changes"
+        } else {
+            "commits only; uncommitted changes are not shown"
+        };
+        out.push_str(&format!("\nTarget: `{}` ({scope})\n", target.label));
+    }
     let mut current_path: Option<&str> = None;
     for entry in entries {
         if current_path != Some(entry.path.as_str()) {
@@ -61,7 +88,15 @@ pub fn render_review(generation: u64, session_id: &str, round: u32, entries: &[E
     if has_previous {
         out.push_str("\nPrevious review rounds are preserved in the session directory.\n");
     }
-    out.push_str("\nDo not stage or commit changes while addressing this review.\n");
+    out.push_str(match target {
+        None => "\nDo not stage or commit changes while addressing this review.\n",
+        Some(Target {
+            work_tree: true, ..
+        }) => "\nYou may commit while addressing this review; new commits stay in the reviewed range.\n",
+        Some(Target {
+            work_tree: false, ..
+        }) => "\nOnly committed changes are reviewed. Commit your fixes so they appear in the reviewed range.\n",
+    });
     out
 }
 
@@ -84,7 +119,7 @@ mod tests {
     #[test]
     fn renders_sections_and_quotes() {
         let entries = vec![entry("src/a.rs", "fix this\nand that")];
-        let text = render_review(9, "session-1", 2, &entries);
+        let text = render_review(9, "session-1", 2, None, &entries);
         assert!(text.starts_with(
             "---\nmiel-event: review\nsession: session-1\ngeneration: 9\nround: 2\n---\n\n# Review (round 2)\n"
         ));
@@ -107,7 +142,7 @@ mod tests {
             carried_from: Some(1),
             outdated: false,
         }];
-        let text = render_review(9, "session-1", 2, &entries);
+        let text = render_review(9, "session-1", 2, None, &entries);
         assert!(text.contains("### src/a.rs (whole file) — carried over from round 1"));
         assert!(text.contains("> このファイルを分割する"));
         assert!(text.contains("Previous review rounds are preserved in the session directory."));
@@ -116,7 +151,38 @@ mod tests {
     #[test]
     fn round_1_does_not_reference_previous() {
         let entries = vec![entry("a", "one")];
-        let text = render_review(1, "session-1", 1, &entries);
+        let text = render_review(1, "session-1", 1, None, &entries);
         assert!(!text.contains("Previous review rounds"));
+    }
+
+    #[test]
+    fn range_target_is_recorded_and_allows_commits() {
+        let entries = vec![entry("a", "one")];
+        let target = Target {
+            label: "main",
+            work_tree: true,
+        };
+        let text = render_review(3, "session-1", 1, Some(&target), &entries);
+        assert!(text.starts_with(
+            "---\nmiel-event: review\nsession: session-1\ngeneration: 3\ntarget: main\nround: 1\n---\n"
+        ));
+        assert!(text.contains("Target: `main` (commits since the merge base"));
+        assert!(text.contains("You may commit while addressing this review"));
+        assert!(!text.contains("Do not stage or commit"));
+
+        let commits = Target {
+            label: "main...feature",
+            work_tree: false,
+        };
+        let text = render_review(3, "session-1", 1, Some(&commits), &entries);
+        assert!(text.contains("Commit your fixes so they appear in the reviewed range."));
+    }
+
+    #[test]
+    fn uncommitted_review_keeps_the_no_commit_instruction() {
+        let entries = vec![entry("a", "one")];
+        let text = render_review(1, "session-1", 1, None, &entries);
+        assert!(!text.contains("target:"));
+        assert!(text.contains("Do not stage or commit changes while addressing this review."));
     }
 }

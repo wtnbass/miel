@@ -12,7 +12,7 @@ Use miel's commands as the protocol boundary. Do not edit miel's XDG state, even
 1. Run `miel wait` and wait for the Markdown event on stdout.
 2. Read the `miel-event` field in the frontmatter.
 3. Handle the event:
-   - `review`: address every applicable comment, run proportionate verification, then run `miel done --message "<summary and verification>" --wait`. Cite the stable `comment-N` identifiers from the review where useful. During this review response, do not stage or commit changes. Read the next event from the command's stdout and return to step 2.
+   - `review`: address every applicable comment, run proportionate verification, then run `miel done --message "<summary and verification>" --wait`. Cite the stable `comment-N` identifiers from the review where useful. Follow the commit instruction at the end of the review: do not stage or commit unless it explicitly allows or asks for commits. Read the next event from the command's stdout and return to step 2.
    - `approved`: end the review loop. Do not stage or commit automatically; follow a later explicit user instruction if they want git operations.
    - `cancelled`: end the review loop because HEAD changed. Do not treat cancellation as approval.
 

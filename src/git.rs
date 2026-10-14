@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use git2::{Delta, DiffFindOptions, DiffOptions, Repository, Status, StatusOptions};
+use git2::{Delta, DiffFindOptions, DiffOptions, Oid, Repository, Status, StatusOptions};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -24,6 +24,79 @@ pub fn head_id(repo: &Repository) -> Option<String> {
     Some(repo.head().ok()?.target()?.to_string())
 }
 
+// レビューする差分の指定。rev は reload のたびに解決し直し、HEAD の移動に追従する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffTarget {
+    // HEAD と working tree の未コミット差分
+    Uncommitted,
+    // merge-base(base, HEAD) と working tree の差分
+    WorkTree {
+        base: String,
+    },
+    // base と head の commit 間差分。merge_base なら merge-base(base, head) を起点にする
+    Commits {
+        base: String,
+        head: String,
+        merge_base: bool,
+    },
+}
+
+// DiffTarget を解決した比較の両端。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resolved {
+    // old 側の commit。unborn HEAD の未コミット差分では None
+    pub base: Option<Oid>,
+    // new 側の commit。None なら working tree と比べる
+    pub head: Option<Oid>,
+}
+
+pub fn resolve(repo: &Repository, target: &DiffTarget) -> Result<Resolved> {
+    match target {
+        DiffTarget::Uncommitted => Ok(Resolved {
+            base: repo.head().ok().and_then(|head| head.target()),
+            head: None,
+        }),
+        DiffTarget::WorkTree { base } => {
+            let base = commit_id(repo, base)?;
+            let head = commit_id(repo, "HEAD")?;
+            Ok(Resolved {
+                base: Some(merge_base(repo, base, head)?),
+                head: None,
+            })
+        }
+        DiffTarget::Commits {
+            base,
+            head,
+            merge_base: use_merge_base,
+        } => {
+            let base = commit_id(repo, base)?;
+            let head = commit_id(repo, head)?;
+            let base = if *use_merge_base {
+                merge_base(repo, base, head)?
+            } else {
+                base
+            };
+            Ok(Resolved {
+                base: Some(base),
+                head: Some(head),
+            })
+        }
+    }
+}
+
+fn commit_id(repo: &Repository, spec: &str) -> Result<Oid> {
+    let commit = repo
+        .revparse_single(spec)
+        .and_then(|object| object.peel_to_commit())
+        .with_context(|| format!("unknown revision: {spec}"))?;
+    Ok(commit.id())
+}
+
+fn merge_base(repo: &Repository, one: Oid, two: Oid) -> Result<Oid> {
+    repo.merge_base(one, two)
+        .with_context(|| format!("no merge base between {one} and {two}"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
     Added,
@@ -38,6 +111,8 @@ pub enum StageState {
     Unstaged,
     Partial,
     Staged,
+    // working tree に未コミットの変更がない、または commit 間で比べている file
+    Committed,
 }
 
 #[derive(Clone)]
@@ -54,19 +129,27 @@ pub struct DiffLine {
     pub content: String,
 }
 
-// 未コミットの全変更 (HEAD vs working tree + untracked) を集める。
-pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
-    let head_tree = match repo.head() {
-        Ok(head) => Some(head.peel_to_tree()?),
-        // unborn HEAD (コミットがまだない) は全ファイルが untracked 扱いになる
-        Err(_) => None,
-    };
+// base と new 側の差分を集める。new 側が working tree なら untracked も含める。
+// unborn HEAD の未コミット差分は base がなく、全ファイルが untracked 扱いになる。
+pub fn collect_diff(repo: &Repository, resolved: &Resolved) -> Result<Vec<FileDiff>> {
+    let base_tree = resolved
+        .base
+        .map(|id| repo.find_commit(id).and_then(|commit| commit.tree()))
+        .transpose()?;
 
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true);
-    let mut diff = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))?;
+    let mut diff = match resolved.head {
+        None => {
+            let mut opts = DiffOptions::new();
+            opts.include_untracked(true)
+                .recurse_untracked_dirs(true)
+                .show_untracked_content(true);
+            repo.diff_tree_to_workdir_with_index(base_tree.as_ref(), Some(&mut opts))?
+        }
+        Some(head) => {
+            let head_tree = repo.find_commit(head)?.tree()?;
+            repo.diff_tree_to_tree(base_tree.as_ref(), Some(&head_tree), None)?
+        }
+    };
     let mut find = DiffFindOptions::new();
     find.renames(true).for_untracked(true);
     // workdir 側の rename は「削除 + untracked」として現れる。
@@ -87,7 +170,7 @@ pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
                     .flatten()
                     .map(|p| p.display().to_string()),
                 status: file_status(delta.status()),
-                stage: StageState::Unstaged,
+                stage: StageState::Committed,
                 is_binary: false,
                 hunks: Vec::new(),
             });
@@ -132,13 +215,15 @@ pub fn collect_diff(repo: &Repository) -> Result<Vec<FileDiff>> {
     )?;
 
     let mut files = files.into_inner();
-    annotate_stage_state(repo, &mut files)?;
+    // index の状態は working tree と比べるときだけ意味を持つ
+    if resolved.head.is_none() {
+        annotate_stage_state(repo, &mut files)?;
+    }
     Ok(files)
 }
 
-// HEAD に対する現在の差分内容を識別する。index の状態は意図的に含めない。
-#[allow(dead_code)] // M10 の Approve を実装するセクション 4・5 から使用する
-pub fn diff_hash(repo: &Repository, files: &[FileDiff]) -> Result<String> {
+// base に対する現在の差分内容を識別する。index の状態は意図的に含めない。
+pub fn diff_hash(repo: &Repository, resolved: &Resolved, files: &[FileDiff]) -> Result<String> {
     let mut files: Vec<&FileDiff> = files.iter().collect();
     files.sort_by(|a, b| (&a.path, a.old_path.as_deref()).cmp(&(&b.path, b.old_path.as_deref())));
 
@@ -168,11 +253,20 @@ pub fn diff_hash(repo: &Repository, files: &[FileDiff]) -> Result<String> {
             }
         }
 
-        // UI 用の diff 行は tab などを正規化するため、worktree の実バイト列も
+        // UI 用の diff 行は tab などを正規化するため、new 側の実バイト列も
         // 入れて内容の異なる差分が同じ hash にならないようにする。
-        let path = workdir.join(&file.path);
-        if path.is_file() {
-            hash_field(&mut hasher, &std::fs::read(path)?);
+        match resolved.head {
+            None => {
+                let path = workdir.join(&file.path);
+                if path.is_file() {
+                    hash_field(&mut hasher, &std::fs::read(path)?);
+                }
+            }
+            Some(head) => {
+                if let Some(content) = blob_content(repo, Some(head), &file.path) {
+                    hash_field(&mut hasher, &content);
+                }
+            }
         }
     }
     Ok(format!("{:x}", hasher.finalize()))
@@ -207,21 +301,27 @@ pub fn unstage_file(repo: &Repository, file: &FileDiff) -> Result<()> {
     Ok(())
 }
 
-// diff の `-` 側 / context 側の line number が指すファイル本体 (HEAD blob) を取り出す。
+// diff の `-` 側 / context 側の line number が指すファイル本体 (base の blob) を取り出す。
 // 追加・untracked や unborn HEAD ではその path の blob が無く、Some を返せない。
-pub fn head_blob_content(repo: &Repository, path: &str) -> Option<Vec<u8>> {
-    let tree = repo.head().ok()?.peel_to_tree().ok()?;
+pub fn old_side_content(repo: &Repository, resolved: &Resolved, path: &str) -> Option<Vec<u8>> {
+    blob_content(repo, resolved.base, path)
+}
+
+// diff の `+` 側 / context 側の line number が指すファイル本体 (working tree または head の blob) を取り出す。
+// 削除ずみや symlink・非通常ファイルでは Some を返せない。
+pub fn new_side_content(repo: &Repository, resolved: &Resolved, path: &str) -> Option<Vec<u8>> {
+    match resolved.head {
+        None => std::fs::read(repo.workdir()?.join(path)).ok(),
+        Some(head) => blob_content(repo, Some(head), path),
+    }
+}
+
+fn blob_content(repo: &Repository, commit: Option<Oid>, path: &str) -> Option<Vec<u8>> {
+    let tree = repo.find_commit(commit?).ok()?.tree().ok()?;
     let entry = tree.get_path(Path::new(path)).ok()?;
     let object = entry.to_object(repo).ok()?;
     let blob = object.as_blob()?;
     Some(blob.content().to_vec())
-}
-
-// diff の `+` 側 / context 側の line number が指すファイル本体 (workdir) を取り出す。
-// 削除ずみや symlink・非通常ファイルでは Some を返せない。
-pub fn workdir_content(repo: &Repository, path: &str) -> Option<Vec<u8>> {
-    let workdir = repo.workdir()?;
-    std::fs::read(workdir.join(path)).ok()
 }
 
 fn remove_index_path(index: &mut git2::Index, path: &str) -> Result<()> {
@@ -311,6 +411,15 @@ mod tests {
         fs::write(repo.workdir().unwrap().join(name), content).unwrap();
     }
 
+    fn uncommitted(repo: &Repository) -> Vec<FileDiff> {
+        collect_diff(repo, &resolve(repo, &DiffTarget::Uncommitted).unwrap()).unwrap()
+    }
+
+    fn uncommitted_hash(repo: &Repository) -> String {
+        let resolved = resolve(repo, &DiffTarget::Uncommitted).unwrap();
+        diff_hash(repo, &resolved, &collect_diff(repo, &resolved).unwrap()).unwrap()
+    }
+
     fn commit_all(repo: &Repository) {
         let mut index = repo.index().unwrap();
         index
@@ -333,7 +442,7 @@ mod tests {
         write(&repo, "a.txt", "two\n");
         write(&repo, "new.txt", "hi\n");
 
-        let files = collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         assert_eq!(files.len(), 2);
 
         let a = files.iter().find(|f| f.path == "a.txt").unwrap();
@@ -359,7 +468,7 @@ mod tests {
         write(&repo, "a.txt", "unstaged\n");
         write(&repo, "new.txt", "untracked\n");
 
-        let all = collect_diff(&repo).unwrap();
+        let all = uncommitted(&repo);
         assert_eq!(all.len(), 2);
         let a = all.iter().find(|file| file.path == "a.txt").unwrap();
         assert_eq!(a.stage, StageState::Partial);
@@ -388,7 +497,7 @@ mod tests {
         write(&repo, "a.txt", "modified\n");
         write(&repo, "new.txt", "new\n");
 
-        let files = collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         stage_file(
             &repo,
             files.iter().find(|file| file.path == "a.txt").unwrap(),
@@ -400,7 +509,7 @@ mod tests {
         )
         .unwrap();
 
-        let staged = collect_diff(&repo).unwrap();
+        let staged = uncommitted(&repo);
         assert_eq!(staged.len(), 2);
         assert!(staged.iter().all(|file| file.stage == StageState::Staged));
         assert!(
@@ -420,12 +529,12 @@ mod tests {
         fs::remove_file(workdir.join("deleted.txt")).unwrap();
         fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
 
-        let files = collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         for file in &files {
             stage_file(&repo, file).unwrap();
         }
 
-        let staged = collect_diff(&repo).unwrap();
+        let staged = uncommitted(&repo);
         assert!(staged.iter().all(|file| file.stage == StageState::Staged));
         assert!(
             staged
@@ -453,16 +562,16 @@ mod tests {
         fs::remove_file(workdir.join("deleted.txt")).unwrap();
         fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
 
-        for file in &collect_diff(&repo).unwrap() {
+        for file in &uncommitted(&repo) {
             stage_file(&repo, file).unwrap();
         }
-        let staged = collect_diff(&repo).unwrap();
+        let staged = uncommitted(&repo);
         assert!(staged.iter().all(|file| file.stage == StageState::Staged));
 
         for file in &staged {
             unstage_file(&repo, file).unwrap();
         }
-        let unstaged = collect_diff(&repo).unwrap();
+        let unstaged = uncommitted(&repo);
         assert_eq!(unstaged.len(), 4);
         assert!(
             unstaged
@@ -478,16 +587,15 @@ mod tests {
         commit_all(&repo);
         write(&repo, "a.txt", "two\n");
 
-        let files = collect_diff(&repo).unwrap();
-        let before_index_change = diff_hash(&repo, &files).unwrap();
+        let before_index_change = uncommitted_hash(&repo);
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("a.txt")).unwrap();
         index.write().unwrap();
-        let after_index_change = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        let after_index_change = uncommitted_hash(&repo);
         assert_eq!(after_index_change, before_index_change);
 
         write(&repo, "a.txt", "three\n");
-        let changed = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        let changed = uncommitted_hash(&repo);
         assert_ne!(changed, before_index_change);
     }
 
@@ -499,15 +607,15 @@ mod tests {
         let workdir = repo.workdir().unwrap();
 
         fs::remove_file(workdir.join("a.txt")).unwrap();
-        let deleted = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        let deleted = uncommitted_hash(&repo);
 
         write(&repo, "a.txt", "one\n");
         write(&repo, "new.txt", "new\n");
-        let added = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        let added = uncommitted_hash(&repo);
 
         fs::remove_file(workdir.join("new.txt")).unwrap();
         fs::rename(workdir.join("a.txt"), workdir.join("renamed.txt")).unwrap();
-        let renamed = diff_hash(&repo, &collect_diff(&repo).unwrap()).unwrap();
+        let renamed = uncommitted_hash(&repo);
 
         assert_ne!(deleted, added);
         assert_ne!(added, renamed);
@@ -522,10 +630,150 @@ mod tests {
         let workdir = repo.workdir().unwrap();
         fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
 
-        let files = collect_diff(&repo).unwrap();
+        let files = uncommitted(&repo);
         assert_eq!(files.len(), 1);
         assert!(matches!(files[0].status, FileStatus::Renamed));
         assert_eq!(files[0].old_path.as_deref(), Some("old.txt"));
         assert_eq!(files[0].path, "new.txt");
+    }
+
+    fn checkout_new_branch(repo: &Repository, name: &str) {
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch(name, &head, false).unwrap();
+        repo.set_head(&format!("refs/heads/{name}")).unwrap();
+    }
+
+    fn paths(files: &[FileDiff]) -> Vec<&str> {
+        let mut paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn work_tree_target_includes_commits_since_merge_base_and_uncommitted_changes() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "base.txt", "base\n");
+        commit_all(&repo);
+        let base_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        checkout_new_branch(&repo, "feature");
+        write(&repo, "committed.txt", "committed\n");
+        commit_all(&repo);
+        write(&repo, "base.txt", "edited\n");
+        write(&repo, "untracked.txt", "new\n");
+
+        let target = DiffTarget::WorkTree { base: base_branch };
+        let resolved = resolve(&repo, &target).unwrap();
+        assert!(resolved.head.is_none());
+        let files = collect_diff(&repo, &resolved).unwrap();
+        assert_eq!(
+            paths(&files),
+            vec!["base.txt", "committed.txt", "untracked.txt"]
+        );
+        let committed = files.iter().find(|f| f.path == "committed.txt").unwrap();
+        assert_eq!(committed.stage, StageState::Committed);
+        let edited = files.iter().find(|f| f.path == "base.txt").unwrap();
+        assert_eq!(edited.stage, StageState::Unstaged);
+
+        // 新しい commit は再解決で同じ範囲に入り、merge-base は動かない
+        commit_all(&repo);
+        let after_commit = resolve(&repo, &target).unwrap();
+        assert_eq!(after_commit.base, resolved.base);
+        let files = collect_diff(&repo, &after_commit).unwrap();
+        assert_eq!(
+            paths(&files),
+            vec!["base.txt", "committed.txt", "untracked.txt"]
+        );
+        assert!(files.iter().all(|f| f.stage == StageState::Committed));
+    }
+
+    #[test]
+    fn commit_targets_compare_trees_with_and_without_merge_base() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "one\n");
+        commit_all(&repo);
+        let main = repo.head().unwrap().shorthand().unwrap().to_string();
+        checkout_new_branch(&repo, "feature");
+        write(&repo, "feature.txt", "feature\n");
+        commit_all(&repo);
+        // main を先へ進め、two-dot と three-dot で結果が分かれるようにする
+        repo.set_head(&format!("refs/heads/{main}")).unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        write(&repo, "main.txt", "main\n");
+        commit_all(&repo);
+        // working tree の変更は commit 間比較に含めない
+        write(&repo, "dirty.txt", "dirty\n");
+
+        let three_dot = resolve(
+            &repo,
+            &DiffTarget::Commits {
+                base: main.clone(),
+                head: "feature".into(),
+                merge_base: true,
+            },
+        )
+        .unwrap();
+        let files = collect_diff(&repo, &three_dot).unwrap();
+        assert_eq!(paths(&files), vec!["feature.txt"]);
+        assert!(files.iter().all(|f| f.stage == StageState::Committed));
+
+        let two_dot = resolve(
+            &repo,
+            &DiffTarget::Commits {
+                base: main,
+                head: "feature".into(),
+                merge_base: false,
+            },
+        )
+        .unwrap();
+        let files = collect_diff(&repo, &two_dot).unwrap();
+        assert_eq!(paths(&files), vec!["feature.txt", "main.txt"]);
+        let removed = files.iter().find(|f| f.path == "main.txt").unwrap();
+        assert_eq!(removed.status, FileStatus::Deleted);
+
+        // new 側は working tree ではなく head commit の blob を読む
+        assert_eq!(
+            new_side_content(&repo, &three_dot, "feature.txt").as_deref(),
+            Some(b"feature\n".as_slice())
+        );
+        assert_eq!(new_side_content(&repo, &three_dot, "dirty.txt"), None);
+        assert_eq!(
+            old_side_content(&repo, &two_dot, "main.txt").as_deref(),
+            Some(b"main\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn commit_target_hash_uses_head_blobs_instead_of_working_tree() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "one\n");
+        commit_all(&repo);
+        write(&repo, "a.txt", "two\n");
+        commit_all(&repo);
+        let target = DiffTarget::Commits {
+            base: "HEAD~1".into(),
+            head: "HEAD".into(),
+            merge_base: false,
+        };
+        let resolved = resolve(&repo, &target).unwrap();
+        let files = collect_diff(&repo, &resolved).unwrap();
+        let before = diff_hash(&repo, &resolved, &files).unwrap();
+        write(&repo, "a.txt", "dirty\n");
+        assert_eq!(diff_hash(&repo, &resolved, &files).unwrap(), before);
+    }
+
+    #[test]
+    fn resolve_reports_unknown_revisions() {
+        let (_dir, repo) = temp_repo();
+        write(&repo, "a.txt", "one\n");
+        commit_all(&repo);
+        let err = resolve(
+            &repo,
+            &DiffTarget::WorkTree {
+                base: "no-such-branch".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no-such-branch"));
     }
 }

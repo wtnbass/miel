@@ -8,6 +8,7 @@ mod review;
 mod runtime;
 mod skill;
 mod state;
+mod target;
 mod theme;
 mod ui;
 mod util;
@@ -30,12 +31,19 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use app::{App, EditorRequest};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Terminal palette. `auto` queries the terminal background (OSC 11) and
     /// falls back to `dark` if it cannot be detected.
     #[arg(long, value_enum, default_value_t = ThemeChoice::Auto, env = "MIEL_THEME")]
     theme: ThemeChoice,
+    /// Review `<rev>` (from its merge base with HEAD to the working tree),
+    /// `<a>..<b>`, or `<a>...<b>` instead of the uncommitted changes.
+    #[arg(value_name = "RANGE", conflicts_with = "pr")]
+    range: Option<String>,
+    /// Review a GitHub pull request (requires `gh`).
+    #[arg(long, value_name = "NUMBER")]
+    pr: Option<u64>,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -93,14 +101,19 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         return run_command(command, &runtime, &repo);
     }
-    let files = git::collect_diff(&repo)?;
-    let store = state::Store::load(&runtime, git::head_id(&repo).as_deref())?;
+    let target = match (cli.range.as_deref(), cli.pr) {
+        (Some(range), _) => target::ReviewTarget::parse(range)?,
+        (None, Some(number)) => target::ReviewTarget::pull_request(&repo, number)?,
+        (None, None) => target::ReviewTarget::uncommitted(),
+    };
+    let files = git::collect_diff(&repo, &git::resolve(&repo, &target.diff)?)?;
+    let store = state::Store::load(&runtime, target.session_scope(&repo).as_deref())?;
     // OSC 11 応答に raw stdin を握るため ratatui::init() より先に呼ぶ。
     theme::init(resolve_theme_mode(cli.theme));
     let mut terminal = ratatui::init();
     let kitty_protocol = enable_keyboard_enhancement();
     let _ = execute!(io::stdout(), EnableMouseCapture);
-    let mut app = App::new(kitty_protocol, repo, runtime, files, store);
+    let mut app = App::new(kitty_protocol, repo, runtime, target, files, store);
 
     // fs watch は起動できなくても、手動リロードだけで動作を続ける。
     let (tx, rx) = mpsc::channel();
@@ -295,7 +308,7 @@ fn suspend_for_editor(
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
 
@@ -384,6 +397,26 @@ mod tests {
             resolve_theme_mode(ThemeChoice::Light),
             theme::ThemeMode::Light
         );
+    }
+
+    #[test]
+    fn clap_parses_range_and_pr_targets() {
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from(["miel", "main...feature"]).unwrap();
+        assert_eq!(cli.range.as_deref(), Some("main...feature"));
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from(["miel", "--pr", "123"]).unwrap();
+        assert_eq!(cli.pr, Some(123));
+
+        // subcommand 名は range より優先する
+        let cli = Cli::try_parse_from(["miel", "review"]).unwrap();
+        assert!(matches!(cli.command, Some(CliCommand::Review)));
+
+        assert!(Cli::try_parse_from(["miel", "main", "--pr", "1"]).is_err());
+        assert!(Cli::try_parse_from(["miel", "--pr", "abc"]).is_err());
+        assert!(Cli::try_parse_from(["miel", "main", "wait"]).is_err());
     }
 
     #[test]

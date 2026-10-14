@@ -44,13 +44,15 @@ pub struct Comment {
 }
 
 // session 単位で永続化される state file の schema。
-// session dir (`sessions/<head>-<id>/state.json`) にひとつだけ置かれる。
+// session dir (`sessions/<scope>-<id>/state.json`) にひとつだけ置かれる。
 #[derive(Serialize, Deserialize, Default)]
 struct StateFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    head_hash: Option<String>,
+    // 未コミット差分では HEAD hash、range 指定では `range-<hash>`。
+    // 旧形式の `head_hash` も読み取る。
+    #[serde(default, alias = "head_hash", skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
     #[serde(default)]
@@ -64,17 +66,17 @@ struct StateFile {
 }
 
 // review state の永続ストア。
-// - active session が現 HEAD に存在すれば load で復帰
+// - active session が現 scope に存在すれば load で復帰
 // - 存在しなければ「未 materialize」の空 Store を返し、最初の書き込みで
 //   session dir + state.json を生成する
 pub struct Store {
     runtime: Runtime,
-    // load 時点の git HEAD。materialize する際の head_hash はこの値を使う。
-    // HEAD が変わったら App 側で load し直す。
-    head_at_load: Option<String>,
+    // load 時点の session scope (未コミット差分なら git HEAD)。materialize する際の
+    // scope はこの値を使う。scope が変わったら App 側で load し直す。
+    scope_at_load: Option<String>,
     // session identity — Some iff materialize 済み
     id: Option<String>,
-    head_hash: Option<String>,
+    scope: Option<String>,
     started_at: Option<u64>,
     // Working state
     pub comments: Vec<Comment>,
@@ -84,20 +86,20 @@ pub struct Store {
 }
 
 impl Store {
-    // 現 HEAD に紐付いた active session を探して復帰する。
+    // 現 scope に紐付いた active session を探して復帰する。
     // 該当なしなら「未 materialize」の空 Store。
-    pub fn load(runtime: &Runtime, head: Option<&str>) -> Result<Store> {
-        let session_path = runtime.find_active_session(head)?;
+    pub fn load(runtime: &Runtime, scope: Option<&str>) -> Result<Store> {
+        let session_path = runtime.find_active_session(scope)?;
         let store = match session_path {
-            Some(dir) => Self::load_from_session_dir(runtime, head, dir)?,
-            None => Self::empty(runtime, head),
+            Some(dir) => Self::load_from_session_dir(runtime, scope, dir)?,
+            None => Self::empty(runtime, scope),
         };
         Ok(store)
     }
 
     fn load_from_session_dir(
         runtime: &Runtime,
-        head_at_load: Option<&str>,
+        scope_at_load: Option<&str>,
         dir: PathBuf,
     ) -> Result<Store> {
         let state_path = dir.join("state.json");
@@ -111,9 +113,9 @@ impl Store {
         };
         Ok(Store {
             runtime: runtime.clone(),
-            head_at_load: head_at_load.map(str::to_string),
+            scope_at_load: scope_at_load.map(str::to_string),
             id: file.id,
-            head_hash: file.head_hash,
+            scope: file.scope,
             started_at: file.started_at,
             comments: file.comments,
             next_id: file.next_id.max(1),
@@ -122,12 +124,12 @@ impl Store {
         })
     }
 
-    fn empty(runtime: &Runtime, head_at_load: Option<&str>) -> Store {
+    fn empty(runtime: &Runtime, scope_at_load: Option<&str>) -> Store {
         Store {
             runtime: runtime.clone(),
-            head_at_load: head_at_load.map(str::to_string),
+            scope_at_load: scope_at_load.map(str::to_string),
             id: None,
-            head_hash: None,
+            scope: None,
             started_at: None,
             comments: Vec::new(),
             next_id: 1,
@@ -144,14 +146,14 @@ impl Store {
         self.id.as_deref()
     }
 
-    pub fn head_hash(&self) -> Option<&str> {
-        self.head_hash.as_deref()
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 
     // materialize 済みなら session dir を返す。まだ未 materialize なら None。
     pub fn session_dir(&self) -> Option<PathBuf> {
         let id = self.id.as_deref()?;
-        Some(self.runtime.session_dir(self.head_hash.as_deref(), id))
+        Some(self.runtime.session_dir(self.scope.as_deref(), id))
     }
 
     // approve のように「まだコメント無しでも session dir が必要」なパスから呼ぶ。
@@ -189,7 +191,7 @@ impl Store {
     // in-memory の session identity を落とし、以降の書き込みは新 session を切る。
     pub fn approve(&mut self) -> Result<Option<String>> {
         let session_id = self.id.take();
-        self.head_hash = None;
+        self.scope = None;
         self.started_at = None;
         self.comments.clear();
         self.next_id = 1;
@@ -204,7 +206,7 @@ impl Store {
     // session dir はそのまま残るので同じ HEAD へ戻ってきたら auto-resume される。
     pub fn detach(&mut self) -> Option<String> {
         let session_id = self.id.take();
-        self.head_hash = None;
+        self.scope = None;
         self.started_at = None;
         self.comments.clear();
         self.next_id = 1;
@@ -213,12 +215,12 @@ impl Store {
         session_id
     }
 
-    // Store は現在の in-memory ヘッド (head_at_load) を新しい値に差し替える。
+    // Store は現在の in-memory scope (scope_at_load) を新しい値に差し替える。
     // 本番 code は HEAD 変更時に `Store::load(runtime, new_head)` を作り直すのでこれを使わない。
     // テストでの detach + 再 load 動作の検証にのみ利用する。
     #[cfg(test)]
-    pub fn set_head_at_load(&mut self, head: Option<String>) {
-        self.head_at_load = head;
+    pub fn set_scope_at_load(&mut self, scope: Option<String>) {
+        self.scope_at_load = scope;
     }
 
     pub fn has_active_data(&self) -> bool {
@@ -305,16 +307,16 @@ impl Store {
         self.save()
     }
 
-    // 未 materialize なら id / head_hash / started_at を新規発番して session dir を切る。
+    // 未 materialize なら id / scope / started_at を新規発番して session dir を切る。
     fn materialize(&mut self) -> Result<()> {
         if self.is_materialized() {
             return Ok(());
         }
         let id = generate_session_id();
-        let dir = self.runtime.session_dir(self.head_at_load.as_deref(), &id);
+        let dir = self.runtime.session_dir(self.scope_at_load.as_deref(), &id);
         fs::create_dir_all(&dir).context("create session dir")?;
         self.id = Some(id);
-        self.head_hash = self.head_at_load.clone();
+        self.scope = self.scope_at_load.clone();
         self.started_at = Some(now_unix_secs());
         Ok(())
     }
@@ -327,7 +329,7 @@ impl Store {
         let state_path = dir.join("state.json");
         let file = StateFile {
             id: self.id.clone(),
-            head_hash: self.head_hash.clone(),
+            scope: self.scope.clone(),
             started_at: self.started_at,
             next_id: self.next_id,
             round: self.round,
@@ -492,7 +494,7 @@ mod tests {
 
         // HEAD 変更を検知して detach
         store.detach();
-        store.set_head_at_load(Some("head-b".into()));
+        store.set_scope_at_load(Some("head-b".into()));
 
         // HEAD_b では新 session が (materialize されるまで) 存在しない
         assert!(!store.is_materialized());

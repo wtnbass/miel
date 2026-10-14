@@ -29,6 +29,7 @@ fn status_label_color(status: FileStatus, stage: StageState) -> (&'static str, C
         StageState::Unstaged => theme::deleted(),
         StageState::Partial => theme::modified(),
         StageState::Staged => theme::added(),
+        StageState::Committed => theme::accent(),
     };
     (label, color)
 }
@@ -762,6 +763,9 @@ fn draw_status_line(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut right: Vec<Span> = Vec::new();
+    if let Some(label) = &app.target.label {
+        right.push(format!("{label} ").fg(theme::accent()));
+    }
     if !app.comment_inbox.visible
         && let Some((current, total)) = app.file_position()
     {
@@ -960,7 +964,14 @@ mod tests {
                 }],
             }],
         }];
-        let app = App::new(false, repo, runtime, files, store);
+        let app = App::new(
+            false,
+            repo,
+            runtime,
+            crate::target::ReviewTarget::uncommitted(),
+            files,
+            store,
+        );
         (dir, app)
     }
 
