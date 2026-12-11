@@ -174,11 +174,14 @@ impl Highlighter {
 
 // 拡張子 → 代替 syntax の extension key を返す。
 // two-face の SyntaxSet に直接載っていないが、実質的に既存 syntax で読める形式を吸収する。
-// JavaScript を選ぶのは、`//` / `/* */` コメント、trailing comma、単一引用符を許すため
-// JSON 変種 (jsonc / json5 / jsonl / ndjson) との相性が最も良いため。
+// JSON 変種 (jsonc / json5 / jsonl / ndjson) に JavaScript を選ぶのは、`//` / `/* */`
+// コメント、trailing comma、単一引用符を許し、相性が最も良いため。
+// jsx を TypeScriptReact へ寄せるのは、JavaScript syntax が JSX を解さず、閉じタグの
+// `/` を正規表現の開始と読んで以降の行まで色を崩すため。TSX は JSX の上位集合である。
 fn alias_extension(extension: &str) -> Option<&'static str> {
     match extension {
-        "jsonc" | "json5" | "jsonl" | "ndjson" => Some("js"),
+        "mjs" | "cjs" | "jsonc" | "json5" | "jsonl" | "ndjson" => Some("js"),
+        "jsx" => Some("tsx"),
         _ => None,
     }
 }
@@ -478,6 +481,8 @@ mod tests {
         for (path, expected) in [
             ("src/main.rs", "Rust"),
             ("web/app.ts", "TypeScript"),
+            ("web/app.mts", "TypeScript"),
+            ("web/app.cts", "TypeScript"),
             ("web/app.tsx", "TypeScriptReact"),
             ("Cargo.toml", "TOML"),
             ("Dockerfile", "Dockerfile"),
@@ -522,6 +527,25 @@ mod tests {
                 .map(|syntax| syntax.name.as_str()),
             Some("JSON"),
         );
+    }
+
+    // ES module / CommonJS を明示する拡張子は JavaScript、JSX は TypeScriptReact へ alias する。
+    #[test]
+    fn javascript_variants_alias_to_javascript_and_jsx_to_typescript_react() {
+        let highlighter = Highlighter::new();
+        for (path, expected) in [
+            ("web/app.mjs", "JavaScript"),
+            ("web/app.cjs", "JavaScript"),
+            ("web/App.jsx", "TypeScriptReact"),
+        ] {
+            assert_eq!(
+                highlighter
+                    .syntax_for_path(path)
+                    .map(|syntax| syntax.name.as_str()),
+                Some(expected),
+                "{path}"
+            );
+        }
     }
 
     #[test]

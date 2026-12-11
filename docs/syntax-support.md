@@ -19,6 +19,9 @@ two-face 0.5.1 の SyntaxSet では native に拾えないが、実質的に既�
 
 | 拡張子 | alias 先 | 備考 |
 | --- | --- | --- |
+| `.mjs` | JavaScript | ES module であることを明示する拡張子 |
+| `.cjs` | JavaScript | CommonJS であることを明示する拡張子 |
+| `.jsx` | TypeScriptReact | JavaScript syntax は JSX を解さず、閉じタグの `/` から後続行の色まで崩れる。TSX は JSX の上位集合 |
 | `.jsonc` | JavaScript | VS Code の `settings.json`、`tsconfig.json` 系。`//` と `/* */` コメントも色付く |
 | `.json5` | JavaScript | trailing comma、単一引用符、コメントを許容する JSON5 |
 | `.jsonl` | JavaScript | JSON Lines。1 行 1 レコード形式 |
